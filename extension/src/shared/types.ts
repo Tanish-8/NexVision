@@ -387,6 +387,9 @@ export interface AgentProgressData {
   readonly rationale?: string;
   readonly executionSuccess?: boolean;
   readonly executionReason?: string;
+  readonly navigationEpoch?: number;
+  readonly navigationCount?: number;
+  readonly recoveryCount?: number;
 }
 
 /** Progress event emitted during background agent execution. */
@@ -553,4 +556,11 @@ export interface ExecuteActionRequest {
 /** Configuration options for the action executor. */
 export interface ExecuteActionOptions {
   readonly timeoutMs?: number;
+  readonly expectedEpoch?: number;
+  readonly navigationTracker?: {
+    isStale(epoch: number): boolean;
+    isClosed?: boolean;
+    isRestricted?: boolean;
+    currentUrl?: string;
+  };
 }

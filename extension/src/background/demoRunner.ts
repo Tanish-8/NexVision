@@ -55,6 +55,7 @@ import { nullVisionAdapter } from './service-worker.js';
 import { createLlamaVisionAdapter } from './llamaVisionAdapter.js';
 import { captureVisibleTab } from './screenshot.js';
 import { executeAction } from './executor.js';
+import { TabNavigationTracker, createTabNavigationTracker, NavigationRecoveryError } from './navigationTracker.js';
 
 // ---------------------------------------------------------------------------
 // Constants
@@ -68,7 +69,10 @@ export {
   calculateDynamicStepBudget,
   MIN_STEP_BUDGET,
   MAX_STEP_BUDGET,
-  DEFAULT_PHASE_RETRY_ALLOWANCE
+  DEFAULT_PHASE_RETRY_ALLOWANCE,
+  TabNavigationTracker,
+  createTabNavigationTracker,
+  NavigationRecoveryError
 };
 
 /**
@@ -140,13 +144,16 @@ export type DemoRunStatus =
   | 'MAX_STEPS_REACHED'
   | 'PLAN_FAILED'
   | 'EXECUTION_FAILED'
-  | 'PERCEPTION_FAILED';
+  | 'PERCEPTION_FAILED'
+  | 'NAVIGATION_FAILED';
 
 export interface DemoRunResult {
   readonly status: DemoRunStatus;
   readonly steps: readonly DemoStep[];
   readonly totalSteps: number;
   readonly message: string;
+  readonly navigationCount?: number;
+  readonly recoveryCount?: number;
 }
 
 export interface DemoRunnerOptions {
@@ -162,6 +169,8 @@ export interface DemoRunnerOptions {
   maxSteps?: number;
   /** Optional runtime phase execution state. */
   phaseState?: PhaseExecutionState;
+  /** Optional navigation tracker for active task navigation management and recovery. */
+  navigationTracker?: TabNavigationTracker;
 }
 
 /**
@@ -306,13 +315,31 @@ export async function verifyActionEffect(
   beforePage: PageRepresentation,
   domProvider: DomPerceptionProvider,
   settleDelayMs = 400,
-  execResult?: ExecutionResult
+  execResult?: ExecutionResult,
+  tracker?: TabNavigationTracker,
+  preExecEpoch?: number
 ): Promise<DemoStepVerification> {
   const valueMatch = execResult?.success && typeof execResult.valueMatch === 'boolean'
     ? execResult.valueMatch
     : undefined;
 
-  if (settleDelayMs > 0) {
+  const navigationOccurred = tracker !== undefined && (
+    (preExecEpoch !== undefined && tracker.isStale(preExecEpoch)) ||
+    tracker.status === 'loading'
+  );
+
+  if (navigationOccurred && tracker) {
+    try {
+      await tracker.waitForReady();
+      tracker.recordRecovery();
+    } catch (err) {
+      return {
+        verified: false,
+        message: `Navigation recovery failed: ${err instanceof Error ? err.message : String(err)}`,
+        ...(valueMatch !== undefined ? { valueMatch } : {})
+      };
+    }
+  } else if (settleDelayMs > 0) {
     await new Promise(resolve => setTimeout(resolve, settleDelayMs));
   }
 
@@ -2040,6 +2067,71 @@ async function runOneStep(
   executedAction?: IntendedAction;
   phaseMilestoneResult?: PhaseMilestoneResult;
 }> {
+  const tracker = options?.navigationTracker;
+
+  // Immediate check for tab lifecycle state
+  if (tracker) {
+    if (tracker.isClosed) {
+      return {
+        step: {
+          stepIndex,
+          perception: {
+            elementCount: 0,
+            interactiveCount: 0,
+            visualObservationCount: 0,
+            privacyFindingCount: 0,
+            visionAdapterName: 'none'
+          },
+          plan: { status: 'FAILED', rationale: `Tab ${tabId} was closed during task execution` }
+        },
+        completed: false,
+        failed: true
+      };
+    }
+    if (tracker.isRestricted) {
+      return {
+        step: {
+          stepIndex,
+          perception: {
+            elementCount: 0,
+            interactiveCount: 0,
+            visualObservationCount: 0,
+            privacyFindingCount: 0,
+            visionAdapterName: 'none'
+          },
+          plan: {
+            status: 'FAILED',
+            rationale: `Cannot inspect or automate restricted URL: ${tracker.currentUrl ?? 'unknown'}`
+          }
+        },
+        completed: false,
+        failed: true
+      };
+    }
+    if (tracker.status === 'loading') {
+      try {
+        await tracker.waitForReady();
+      } catch (waitErr: any) {
+        return {
+          step: {
+            stepIndex,
+            perception: {
+              elementCount: 0,
+              interactiveCount: 0,
+              visualObservationCount: 0,
+              privacyFindingCount: 0,
+              visionAdapterName: 'none'
+            },
+            plan: { status: 'FAILED', rationale: waitErr.message || 'Navigation recovery timed out' }
+          },
+          completed: false,
+          failed: true
+        };
+      }
+    }
+  }
+
+  let perceptionEpoch = tracker?.epoch ?? 0;
 
   // 1. Perception (DOM + screenshot + vision)
   onProgress?.({
@@ -2062,24 +2154,41 @@ async function runOneStep(
   };
 
   // DOM-sufficient vision skip: probe DOM first (no screenshot required).
-  // If the DOM already provides enough interactive targets, skip the optional
-  // vision inference request entirely. This prevents the ~58 s llama.cpp
-  // image-encoding latency from competing with the planner on pages where
-  // DOM alone is sufficient for grounding (e.g. pages with ≥1 interactive element).
-  // The existing vision fallback path (llama-server unavailable → DOM-only retry)
-  // is preserved for cases where DOM probing yields zero usable targets.
   let domProbe: PageRepresentation | undefined;
   try {
     domProbe = await domProvider();
   } catch {
-    // DOM probe failure — fall through to the standard perceivePage path which
-    // will surface the DOM error through its own error handling.
+    // DOM probe failure — fall through to the standard perceivePage path
+  }
+
+  // If navigation occurred while probing DOM, wait for page ready and retry
+  if (tracker && tracker.isStale(perceptionEpoch)) {
+    try {
+      await tracker.waitForReady();
+      tracker.recordRecovery();
+      perceptionEpoch = tracker.epoch;
+      domProbe = await domProvider();
+    } catch (recErr: any) {
+      return {
+        step: {
+          stepIndex,
+          perception: {
+            elementCount: 0,
+            interactiveCount: 0,
+            visualObservationCount: 0,
+            privacyFindingCount: 0,
+            visionAdapterName: 'none'
+          },
+          plan: { status: 'FAILED', rationale: recErr.message || 'Navigation recovery failed' }
+        },
+        completed: false,
+        failed: true
+      };
+    }
   }
 
   const domSufficient = domProbe !== undefined && hasSufficientDomTargets(domProbe);
 
-  // Wrap the already-fetched DOM snapshot so perceivePage does not issue a
-  // second IPC round-trip for the same step when DOM was successfully probed.
   const effectiveDomProvider: DomPerceptionProvider = domProbe !== undefined
     ? async () => domProbe as PageRepresentation
     : domProvider;
@@ -2101,6 +2210,34 @@ async function runOneStep(
   }
 
   let perceptionResult = await perceivePage(effectiveDomProvider, screenshotProvider, visionAdapter);
+
+  // Stale asynchronous perception check: if navigation occurred while perceivePage was running, discard & re-perceive
+  if (tracker && tracker.isStale(perceptionEpoch)) {
+    try {
+      await tracker.waitForReady();
+      tracker.recordRecovery();
+      perceptionEpoch = tracker.epoch;
+      domProbe = await domProvider();
+      const freshDomProvider: DomPerceptionProvider = async () => domProbe as PageRepresentation;
+      perceptionResult = await perceivePage(freshDomProvider, screenshotProvider, visionAdapter);
+    } catch (recErr: any) {
+      return {
+        step: {
+          stepIndex,
+          perception: {
+            elementCount: 0,
+            interactiveCount: 0,
+            visualObservationCount: 0,
+            privacyFindingCount: 0,
+            visionAdapterName: visionAdapter.name
+          },
+          plan: { status: 'FAILED', rationale: recErr.message || 'Navigation recovery failed' }
+        },
+        completed: false,
+        failed: true
+      };
+    }
+  }
 
   // If vision failed (llama-server down, timeout, or decoding failure), retry with null adapter (DOM-only)
   if (!perceptionResult.success && perceptionResult.error.origin === 'vision') {
@@ -2306,7 +2443,7 @@ async function runOneStep(
   const driver = new LocalAgentDriver();
   const planResult = await planNextStep(plannerInput, driver);
 
-  const planSummary: DemoStepPlan = {
+  let planSummary: DemoStepPlan = {
     status: planResult.status,
     rationale: 'rationale' in planResult ? planResult.rationale :
                'summary' in planResult ? planResult.summary :
@@ -2370,58 +2507,132 @@ async function runOneStep(
     }
   });
 
-  // 5. Execution via Phase 3B executeAction
+  // 5. Stale Action Invalidation & Re-Grounding (M1 Requirement B & C)
+  let actionToExecute = planResult.action;
+  let executionPage = safePage;
+
+  if (tracker && tracker.isStale(perceptionEpoch)) {
+    onProgress?.({
+      runId,
+      stepIndex,
+      phase: 'planning',
+      status: 'failed',
+      message: `Navigation detected during planning (epoch ${perceptionEpoch} -> ${tracker.epoch}) — invalidating stale action and re-perceiving new page…`,
+      timestamp: Date.now()
+    });
+
+    try {
+      await tracker.waitForReady();
+      tracker.recordRecovery();
+      perceptionEpoch = tracker.epoch;
+
+      const freshDom = await domProvider();
+      const freshSanitized = sanitizePageRepresentation(freshDom);
+      executionPage = freshSanitized.pageRepresentation;
+      const freshTargets = buildAvailableTargets(executionPage, [], undefined);
+
+      if (freshTargets.length === 0) {
+        return {
+          step: {
+            stepIndex,
+            perception: perceptionSummary,
+            plan: { status: 'FAILED', rationale: 'No actionable targets found on page after navigation' }
+          },
+          completed: false,
+          failed: true
+        };
+      }
+
+      const refreshedPlannerInput: PlannerInput = {
+        ...plannerInput,
+        context: {
+          ...plannerInput.context,
+          page: executionPage,
+          availableTargets: freshTargets
+        }
+      };
+      const refreshedPlanResult = await planNextStep(refreshedPlannerInput, driver);
+      if (refreshedPlanResult.status === 'ACTION') {
+        actionToExecute = refreshedPlanResult.action;
+        planSummary = {
+          status: 'ACTION',
+          actionType: actionToExecute.type,
+          targetElementId: actionToExecute.target.elementId,
+          rationale: 'rationale' in refreshedPlanResult ? String(refreshedPlanResult.rationale) : undefined
+        };
+      } else {
+        const rationale =
+          'rationale' in refreshedPlanResult ? String(refreshedPlanResult.rationale) :
+          'summary' in refreshedPlanResult ? String(refreshedPlanResult.summary) :
+          'message' in refreshedPlanResult ? String(refreshedPlanResult.message) : undefined;
+        return {
+          step: {
+            stepIndex,
+            perception: perceptionSummary,
+            plan: {
+              status: refreshedPlanResult.status,
+              rationale
+            }
+          },
+          completed: refreshedPlanResult.status === 'COMPLETED',
+          failed: refreshedPlanResult.status === 'FAILED'
+        };
+      }
+    } catch (recErr: any) {
+      return {
+        step: {
+          stepIndex,
+          perception: perceptionSummary,
+          plan: { status: 'FAILED', rationale: recErr.message || 'Navigation recovery failed' }
+        },
+        completed: false,
+        failed: true
+      };
+    }
+  }
+
+  // 6. Execution via Phase 3B executeAction
   onProgress?.({
     runId,
     stepIndex,
     phase: 'execution',
     status: 'running',
-    message: `Executing ${planResult.action.type}…`,
+    message: `Executing ${actionToExecute.type}…`,
     timestamp: Date.now()
   });
 
-  const execResult = await executeAction({ action: planResult.action, tabId });
+  const preExecEpoch = tracker?.epoch ?? 0;
+  const execResult = await executeAction(
+    { action: actionToExecute, tabId },
+    { expectedEpoch: preExecEpoch, navigationTracker: tracker }
+  );
 
-  const execSummary: DemoStepExecution = {
-    success: execResult.success,
-    actionType: execResult.actionType,
-    elementId: execResult.elementId,
-    reason: !execResult.success ? execResult.reason : undefined
-  };
+  const navigationTriggered = tracker !== undefined && (
+    tracker.isStale(preExecEpoch) ||
+    tracker.status === 'loading'
+  );
 
-  onProgress?.({
-    runId,
-    stepIndex,
-    phase: 'execution',
-    status: execResult.success ? 'completed' : 'failed',
-    message: execResult.success ? `${execSummary.actionType} executed ✓` : `Failed: ${execSummary.reason}`,
-    timestamp: Date.now(),
-    data: {
-      executionSuccess: execResult.success,
-      executionReason: execSummary.reason,
-      actionType: execSummary.actionType
-    }
-  });
-
-  // 6. Semantic Post-Action Verification
+  // 7. Semantic Post-Action Verification
   let verificationSummary: DemoStepVerification;
 
-  if (execResult.success) {
+  if (execResult.success || navigationTriggered) {
     onProgress?.({
       runId,
       stepIndex,
       phase: 'verification',
       status: 'running',
-      message: `Verifying page state after ${planResult.action.type}…`,
+      message: `Verifying page state after ${actionToExecute.type}…`,
       timestamp: Date.now()
     });
 
     verificationSummary = await verifyActionEffect(
-      planResult.action,
-      safePage,
+      actionToExecute,
+      executionPage,
       domProvider,
       options?.verificationSettleMs,
-      execResult
+      execResult,
+      tracker,
+      preExecEpoch
     );
 
     if (execResult.success && typeof execResult.valueMatch === 'boolean') {
@@ -2445,7 +2656,7 @@ async function runOneStep(
   } else {
     verificationSummary = {
       verified: false,
-      message: `Execution failed: ${execSummary.reason ?? 'unknown'}`
+      message: `Execution failed: ${execResult.reason ?? 'unknown'}`
     };
     onProgress?.({
       runId,
@@ -2457,22 +2668,46 @@ async function runOneStep(
     });
   }
 
+  const isNavSuccess = !execResult.success && navigationTriggered && verificationSummary.verified;
+  const effectiveSuccess = execResult.success || isNavSuccess;
+
+  const execSummary: DemoStepExecution = {
+    success: effectiveSuccess,
+    actionType: execResult.actionType ?? actionToExecute.type,
+    elementId: execResult.elementId ?? actionToExecute.target.elementId,
+    reason: !effectiveSuccess ? execResult.reason : undefined
+  };
+
+  onProgress?.({
+    runId,
+    stepIndex,
+    phase: 'execution',
+    status: effectiveSuccess ? 'completed' : 'failed',
+    message: effectiveSuccess ? `${execSummary.actionType} executed ✓` : `Failed: ${execSummary.reason}`,
+    timestamp: Date.now(),
+    data: {
+      executionSuccess: effectiveSuccess,
+      executionReason: execSummary.reason,
+      actionType: execSummary.actionType
+    }
+  });
+
   const afterPage = verificationSummary.afterPage;
   const phaseMilestoneResult = (activePhase && afterPage)
     ? verifyPhaseMilestone(
         activePhase,
-        planResult.action,
-        safePage,
+        actionToExecute,
+        executionPage,
         afterPage,
         verificationSummary
       )
     : undefined;
 
-  const goalCheck = (execResult.success && afterPage)
+  const goalCheck = (effectiveSuccess && afterPage)
     ? verifyGoalSatisfaction(
         plannerInput.goal,
-        planResult.action,
-        safePage,
+        actionToExecute,
+        executionPage,
         afterPage,
         verificationSummary
       )
@@ -2487,10 +2722,10 @@ async function runOneStep(
       verification: verificationSummary
     },
     completed: goalCheck.satisfied,
-    failed: !execResult.success,
+    failed: !effectiveSuccess,
     // Forward the resolved action so the outer loop can record it in history.
     // Only set on execution success; text payload is never stored (privacy boundary).
-    executedAction: execResult.success ? planResult.action : undefined,
+    executedAction: effectiveSuccess ? actionToExecute : undefined,
     phaseMilestoneResult
   };
 }
@@ -2539,6 +2774,14 @@ export async function runDemoAgentWithProvider(
   const steps: DemoStep[] = [];
   const history: PlannerHistoryStep[] = [];
 
+  const tracker = options?.navigationTracker ?? (
+    (typeof chrome !== 'undefined' && chrome?.tabs?.onUpdated)
+      ? createTabNavigationTracker(tabId, runId)
+      : undefined
+  );
+  const ownsTracker = !options?.navigationTracker && tracker !== undefined;
+
+  try {
   // Phase B: Upfront Task Understanding & Decomposition (text-only, non-blocking fallback)
   let taskPlan: TaskPlan | undefined;
   try {
@@ -2603,14 +2846,18 @@ export async function runDemoAgentWithProvider(
           status: 'COMPLETED',
           steps,
           totalSteps: steps.length,
-          message: goalOutcome.rationale
+          message: goalOutcome.rationale,
+          navigationCount: tracker?.navigationCount,
+          recoveryCount: tracker?.recoveryCount
         };
       } else if (currentPhaseIndex >= taskPlan.phases.length) {
         return {
           status: 'PLAN_FAILED',
           steps,
           totalSteps: steps.length,
-          message: goalOutcome.rationale
+          message: goalOutcome.rationale,
+          navigationCount: tracker?.navigationCount,
+          recoveryCount: tracker?.recoveryCount
         };
       }
     }
@@ -2654,7 +2901,8 @@ export async function runDemoAgentWithProvider(
       runId,
       {
         ...options,
-        phaseState
+        phaseState,
+        navigationTracker: tracker
       }
     );
 
@@ -2662,13 +2910,21 @@ export async function runDemoAgentWithProvider(
 
     if (failed) {
       const reason = step.plan.rationale ?? 'Unknown failure';
+      const isNavFailed =
+        reason.includes('closed during task execution') ||
+        reason.includes('restricted URL') ||
+        reason.includes('Navigation timed out') ||
+        reason.includes('Navigation recovery failed');
       const perceptionFailed = step.plan.rationale?.startsWith('Perception failed');
       return {
-        status: perceptionFailed ? 'PERCEPTION_FAILED' :
+        status: isNavFailed ? 'NAVIGATION_FAILED' :
+                perceptionFailed ? 'PERCEPTION_FAILED' :
                 step.execution && !step.execution.success ? 'EXECUTION_FAILED' : 'PLAN_FAILED',
         steps,
         totalSteps: steps.length,
-        message: reason
+        message: reason,
+        navigationCount: tracker?.navigationCount,
+        recoveryCount: tracker?.recoveryCount
       };
     }
 
@@ -2765,7 +3021,9 @@ export async function runDemoAgentWithProvider(
                 status: 'COMPLETED',
                 steps,
                 totalSteps: steps.length,
-                message: goalOutcome.rationale
+                message: goalOutcome.rationale,
+                navigationCount: tracker?.navigationCount,
+                recoveryCount: tracker?.recoveryCount
               };
             } else if (allPhasesDone || activePhase.intent === 'verify_outcome' || onlyVerifyPhasesRemain) {
               // Targeted bounded wait for active CSS transition if a dialog or click was involved
@@ -2800,7 +3058,9 @@ export async function runDemoAgentWithProvider(
                       status: 'COMPLETED',
                       steps,
                       totalSteps: steps.length,
-                      message: recheckOutcome.rationale
+                      message: recheckOutcome.rationale,
+                      navigationCount: tracker?.navigationCount,
+                      recoveryCount: tracker?.recoveryCount
                     };
                   }
                 } catch {
@@ -2812,7 +3072,9 @@ export async function runDemoAgentWithProvider(
                 status: 'PLAN_FAILED',
                 steps,
                 totalSteps: steps.length,
-                message: goalOutcome.rationale
+                message: goalOutcome.rationale,
+                navigationCount: tracker?.navigationCount,
+                recoveryCount: tracker?.recoveryCount
               };
             } else {
               console.log(
@@ -2830,7 +3092,9 @@ export async function runDemoAgentWithProvider(
             status: 'PLAN_FAILED',
             steps,
             totalSteps: steps.length,
-            message: `Exceeded maximum retries (${MAX_PHASE_RETRIES}) for phase '${activePhase.phaseId}'`
+            message: `Exceeded maximum retries (${MAX_PHASE_RETRIES}) for phase '${activePhase.phaseId}'`,
+            navigationCount: tracker?.navigationCount,
+            recoveryCount: tracker?.recoveryCount
           };
         }
       }
@@ -2841,7 +3105,9 @@ export async function runDemoAgentWithProvider(
           status: 'COMPLETED',
           steps,
           totalSteps: steps.length,
-          message: step.plan.rationale ?? 'Goal completed'
+          message: step.plan.rationale ?? 'Goal completed',
+          navigationCount: tracker?.navigationCount,
+          recoveryCount: tracker?.recoveryCount
         };
       }
     }
@@ -2851,6 +3117,13 @@ export async function runDemoAgentWithProvider(
     status: 'MAX_STEPS_REACHED',
     steps,
     totalSteps: steps.length,
-    message: `Reached maximum of ${stepBudget} steps`
+    message: `Reached maximum of ${stepBudget} steps`,
+    navigationCount: tracker?.navigationCount,
+    recoveryCount: tracker?.recoveryCount
   };
+  } finally {
+    if (ownsTracker && tracker) {
+      tracker.dispose();
+    }
+  }
 }
