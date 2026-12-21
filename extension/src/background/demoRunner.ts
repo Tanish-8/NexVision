@@ -48,7 +48,12 @@ import {
   extractTimestampFromElement
 } from '../shared/planner.js';
 import { sanitizePageRepresentation } from '../privacy/sanitizer.js';
-import { LocalAgentDriver, decomposeTaskGoal, summarizeTaskPlanForLogs } from './localAgent.js';
+import {
+  LocalAgentDriver,
+  DefaultLocalLlamaChatClient,
+  decomposeTaskGoal,
+  summarizeTaskPlanForLogs,
+} from './localAgent.js';
 import { perceivePage } from './orchestrator.js';
 import type { DomPerceptionProvider, VisualObservation } from './orchestrator.js';
 import { nullVisionAdapter } from './service-worker.js';
@@ -57,6 +62,25 @@ import { captureVisibleTab } from './screenshot.js';
 import { executeAction } from './executor.js';
 import { decideRecovery, type RecoveryDecision } from '../assistant/reliability.js';
 import { parseOpenSectionGoal, findOpenSectionCandidate } from './openSection.js';
+import {
+  scoreRouteCandidates,
+  decideRoute,
+  findVisitedRoute,
+  findSearchRoute,
+  extractVisitedLabels,
+  ambiguousRouteQuestion,
+  noRouteQuestion,
+  pageKey,
+  MAX_CROSS_PAGE_HOPS,
+  CROSS_PAGE_DEADLINE_MS,
+  ROUTE_MODEL_TIMEOUT_MS,
+  type RouteCandidate,
+} from './crossPageOpen.js';
+import {
+  rememberVisitedPage,
+  sanitizeVisitedPage,
+  type VisitedPageMemory,
+} from '../assistant/conversationState.js';
 import { TabNavigationTracker, createTabNavigationTracker, NavigationRecoveryError } from './navigationTracker.js';
 
 // ---------------------------------------------------------------------------
@@ -112,7 +136,7 @@ export interface DemoStepPerception {
 }
 
 export interface DemoStepPlan {
-  readonly status: PlannerResult['status'];
+  readonly status: PlannerResult['status'] | 'NEEDS_CLARIFICATION';
   readonly rationale?: string;
   readonly targetElementId?: string;
   readonly actionType?: string;
@@ -147,7 +171,8 @@ export type DemoRunStatus =
   | 'PLAN_FAILED'
   | 'EXECUTION_FAILED'
   | 'PERCEPTION_FAILED'
-  | 'NAVIGATION_FAILED';
+  | 'NAVIGATION_FAILED'
+  | 'NEEDS_CLARIFICATION';
 
 export interface DemoRunResult {
   readonly status: DemoRunStatus;
@@ -159,6 +184,13 @@ export interface DemoRunResult {
   /** M1: navigations observed / navigation recoveries performed during the run. */
   readonly navigationCount?: number;
   readonly recoveryCount?: number;
+  /** Cross-page: plain question when the route is ambiguous/missing. */
+  readonly clarificationQuestion?: string;
+  readonly clarificationOptions?: readonly string[];
+  /** Cross-page: route labels travelled, in order. */
+  readonly routePath?: readonly string[];
+  /** Updated local visited-page memory (sanitized) for persistence. */
+  readonly visitedPages?: readonly VisitedPageMemory[];
 }
 
 export interface DemoRunnerOptions {
@@ -180,6 +212,71 @@ export interface DemoRunnerOptions {
   planningTimeoutMs?: number;
   /** Cap for upfront task decomposition in ms. Default: 15000. */
   decompositionTimeoutMs?: number;
+  /** Cross-page: conversation context terms for route scoring. */
+  contextTerms?: readonly string[];
+  /** Cross-page: user's clarification answer / preferred route hint. */
+  routeHint?: string;
+  /** Cross-page: local visited-page memory from conversation state. */
+  visitedPages?: readonly VisitedPageMemory[];
+  /** Cross-page: called with updated visited-page memory to persist. */
+  onVisitedPagesUpdated?: (pages: readonly VisitedPageMemory[]) => void;
+  /** Cross-page: safe same-origin URL navigation (service-worker injected). */
+  navigateToUrl?: (url: string) => Promise<boolean>;
+  /** Cross-page: browser back for route backtracking (service-worker injected). */
+  navigateBack?: () => Promise<boolean>;
+  /** Cross-page: max navigation hops before final open. Default: 4. */
+  crossPageMaxHops?: number;
+  /** Cross-page: overall deadline in ms. Default: 75000. */
+  crossPageDeadlineMs?: number;
+  /** Cross-page: local-model route-choice fallback cap in ms. Default: 8000. */
+  routeModelTimeoutMs?: number;
+  /** Internal mutable cross-page search state shared across steps. */
+  crossPageState?: CrossPageSearchState;
+}
+
+interface CrossPageAlternative {
+  readonly label: string;
+  readonly href?: string;
+  readonly destinationKey: string;
+  readonly score: number;
+}
+
+interface CrossPageStackFrame {
+  readonly pageKey: string;
+  readonly alternatives: CrossPageAlternative[];
+  returned?: boolean;
+}
+
+export interface CrossPageSearchState {
+  hops: number;
+  actions: number;
+  readonly startedAt: number;
+  readonly visitedKeys: Set<string>;
+  readonly triedKeys: Set<string>;
+  readonly stack: CrossPageStackFrame[];
+  readonly routePath: string[];
+  visitedPages: VisitedPageMemory[];
+  announcedSearch: boolean;
+  searchTriedKeys: Set<string>;
+  directTriedKeys: Set<string>;
+}
+
+function createCrossPageState(options?: DemoRunnerOptions): CrossPageSearchState {
+  return {
+    hops: 0,
+    actions: 0,
+    startedAt: Date.now(),
+    visitedKeys: new Set(),
+    triedKeys: new Set(),
+    stack: [],
+    routePath: [],
+    visitedPages: (options?.visitedPages ?? [])
+      .map((p) => sanitizeVisitedPage(p))
+      .filter((p): p is VisitedPageMemory => Boolean(p)),
+    announcedSearch: false,
+    searchTriedKeys: new Set(),
+    directTriedKeys: new Set(),
+  };
 }
 
 /**
@@ -225,6 +322,49 @@ export async function withPlanningTimeout<T>(
     ]);
   } finally {
     if (timer) clearTimeout(timer);
+  }
+}
+
+/**
+ * Local-model route-choice fallback: chooses among grounded candidates
+ * only. Returns undefined unless the model picks a valid index with
+ * enough confidence; the caller then asks a plain clarification.
+ */
+async function chooseRouteWithModel(
+  label: string,
+  candidates: readonly RouteCandidate[],
+  options?: DemoRunnerOptions,
+): Promise<RouteCandidate | undefined> {
+  if (!candidates.length) return undefined;
+  const timeoutMs = options?.routeModelTimeoutMs ?? ROUTE_MODEL_TIMEOUT_MS;
+  const client = options?.chatClient ?? new DefaultLocalLlamaChatClient({ timeoutMs });
+  const listing = candidates.slice(0, 6).map((c, i) =>
+    `${i}. "${c.label}"${c.href ? ` -> ${new URL(c.href).pathname}` : ''}`,
+  ).join('\n');
+  try {
+    const result = await withPlanningTimeout(client.chat({
+      systemPrompt:
+        'You choose a navigation route on a website. Reply with JSON only: ' +
+        '{"choice": <index or null>, "confidence": <0 to 1>}. ' +
+        'Choose null if none clearly leads to the target section. Never invent options.',
+      userPrompt:
+        `Target section to open: "${label}"\nVisible navigation options:\n${listing}\n` +
+        'Which option most likely leads to a page containing the target section?',
+      temperature: 0,
+      maxTokens: 80,
+    }), timeoutMs, 'Route choice');
+    if (!result.success) return undefined;
+    const match = result.content.match(/\{[\s\S]*\}/);
+    if (!match) return undefined;
+    const parsed = JSON.parse(match[0]) as { choice?: unknown; confidence?: unknown };
+    const choice = typeof parsed.choice === 'number' ? parsed.choice : -1;
+    const confidence = typeof parsed.confidence === 'number' ? parsed.confidence : 0;
+    if (choice < 0 || choice >= Math.min(6, candidates.length) || confidence < 0.65) {
+      return undefined;
+    }
+    return candidates[choice];
+  } catch {
+    return undefined;
   }
 }
 
@@ -2109,6 +2249,7 @@ async function runOneStep(
   failed: boolean;
   executedAction?: IntendedAction;
   phaseMilestoneResult?: PhaseMilestoneResult;
+  clarification?: { question: string; options: readonly string[] };
 }> {
   const tracker = options?.navigationTracker;
 
@@ -2328,6 +2469,29 @@ async function runOneStep(
   const sanitized = sanitizePageRepresentation(domRepresentation);
   const safePage = sanitized.pageRepresentation;
 
+  // Cross-page: remember this page (sanitized origin+path + labels only)
+  // as a future route hint, and mark it visited for loop prevention.
+  const crossPageGoalEarly = parseOpenSectionGoal(goal.description);
+  const crossState = options?.crossPageState;
+  if (crossPageGoalEarly && crossState) {
+    const key = pageKey(safePage.metadata?.url);
+    if (key) crossState.visitedKeys.add(key);
+    const merged = rememberVisitedPage(
+      {
+        entities: [], preferences: {}, completedSteps: [],
+        visitedPages: crossState.visitedPages, summary: '', turnCount: 0,
+      },
+      {
+        url: safePage.metadata?.url,
+        title: safePage.metadata?.title,
+        labels: extractVisitedLabels(safePage),
+        visitedAt: Date.now(),
+      },
+    );
+    crossState.visitedPages = [...merged.visitedPages];
+    options?.onVisitedPagesUpdated?.(crossState.visitedPages);
+  }
+
   const perceptionSummary: DemoStepPerception = {
     elementCount: safePage.elements.length,
     interactiveCount: safePage.elements.filter(e => e.interactive).length,
@@ -2488,15 +2652,23 @@ async function runOneStep(
   );
   // Deterministic fast path: open/expand/show a named visible section is a
   // grounded click (or already-open report) — no LLM planning, no typing
-  // into buttons, no 100s model wait.
+  // into buttons, no 100s model wait. If the target is absent, bounded
+  // cross-page route search travels same-site toward it instead of
+  // falling through to open-ended LLM planning.
   let planResult: PlannerResult | undefined;
+  let syntheticNavigation:
+    | { kind: 'url'; url: string; label: string }
+    | { kind: 'back'; label: string }
+    | undefined;
+  let isCrossPageRouteAction = false;
   if (openSectionGoal) {
-    const candidate = findOpenSectionCandidate(safePage, availableTargets, openSectionGoal.label);
+    const label = openSectionGoal.label;
+    const candidate = findOpenSectionCandidate(safePage, availableTargets, label);
     if (candidate?.alreadyExpanded) {
       planResult = {
         status: 'COMPLETED',
         planId: `plan_${goal.id}_step_${stepIndex}`,
-        summary: `${openSectionGoal.label} is already open.`,
+        summary: `${label} is already open.`,
       };
     } else if (candidate) {
       const created = createIntendedAction({
@@ -2511,9 +2683,198 @@ async function runOneStep(
           planId: `plan_${goal.id}_step_${stepIndex}`,
           action: created.action,
           targetElementId: candidate.target.elementId,
-          rationale: `Opening the visible "${openSectionGoal.label}" section`,
+          rationale: `Opened ${label}.`,
         };
       }
+    } else if (crossState) {
+      const maxHops = options?.crossPageMaxHops ?? MAX_CROSS_PAGE_HOPS;
+      const deadlineMs = options?.crossPageDeadlineMs ?? CROSS_PAGE_DEADLINE_MS;
+      const currentKey = pageKey(safePage.metadata?.url);
+      const clarification = (question: string, opts: readonly string[] = []) => ({
+        step: {
+          stepIndex,
+          perception: perceptionSummary,
+          plan: { status: 'NEEDS_CLARIFICATION' as const, rationale: question },
+        },
+        completed: false,
+        failed: false,
+        clarification: { question, options: opts },
+      });
+
+      if (!crossState.announcedSearch) {
+        crossState.announcedSearch = true;
+        onProgress?.({
+          runId, stepIndex, phase: 'planning', status: 'running',
+          message: `${label} isn't on this page. I'll look for it.`,
+          timestamp: Date.now(),
+        });
+      }
+
+      const clickPlan = (target: ActionTarget, rationale: string): PlannerResult | undefined => {
+        const created = createIntendedAction({
+          id: `intent_${target.observationId}_click`,
+          type: 'click', target, timestamp: Date.now(),
+        });
+        return created.success
+          ? {
+              status: 'ACTION',
+              planId: `plan_${goal.id}_step_${stepIndex}`,
+              action: created.action,
+              targetElementId: target.elementId,
+              rationale,
+            }
+          : undefined;
+      };
+      const dummyTarget = availableTargets[0] as ActionTarget;
+      const syntheticPlan = (rationale: string): PlannerResult | undefined =>
+        clickPlan(dummyTarget, rationale);
+
+      // Backtrack helper: return to the previous page and let the next
+      // step try its next alternative; undefined when nowhere to go.
+      const tryBacktrack = (): PlannerResult | undefined => {
+        while (crossState.stack.length) {
+          const frame = crossState.stack[crossState.stack.length - 1] as CrossPageStackFrame;
+          if (frame.returned) { crossState.stack.pop(); continue; }
+          const alt = frame.alternatives.find(
+            (a) => !crossState.triedKeys.has(`${frame.pageKey}|${a.destinationKey}`) &&
+              !crossState.visitedKeys.has(a.destinationKey),
+          );
+          if (!alt) { crossState.stack.pop(); continue; }
+          if (options?.navigateBack) {
+            frame.returned = true;
+            syntheticNavigation = { kind: 'back', label: alt.label };
+            isCrossPageRouteAction = true;
+            crossState.hops++;
+            return syntheticPlan(`That page didn't have ${label}. Trying another way.`);
+          }
+          if (alt.href && options?.navigateToUrl) {
+            frame.returned = true;
+            syntheticNavigation = { kind: 'url', url: alt.href, label: alt.label };
+            isCrossPageRouteAction = true;
+            crossState.hops++;
+            crossState.triedKeys.add(`${frame.pageKey}|${alt.destinationKey}`);
+            crossState.routePath.push(alt.label);
+            return syntheticPlan(`That page didn't have ${label}. Trying "${alt.label}".`);
+          }
+          return undefined;
+        }
+        return undefined;
+      };
+
+      if (Date.now() - crossState.startedAt > deadlineMs || crossState.hops >= maxHops) {
+        planResult = tryBacktrack();
+        if (!planResult) return clarification(noRouteQuestion(label));
+      }
+
+      // 1) Visited-page memory direct route.
+      if (!planResult) {
+        const visited = findVisitedRoute(crossState.visitedPages, label, safePage.metadata?.url);
+        if (visited && !crossState.directTriedKeys.has(visited.url)) {
+          crossState.directTriedKeys.add(visited.url);
+          const visibleLink = scoreRouteCandidates(safePage, availableTargets, {
+            label, contextTerms: options?.contextTerms, routeHint: options?.routeHint,
+          }).find((c) => c.href === visited.url);
+          if (visibleLink) {
+            crossState.triedKeys.add(`${currentKey}|${visibleLink.destinationKey}`);
+            crossState.hops++;
+            crossState.routePath.push(visibleLink.label);
+            isCrossPageRouteAction = true;
+            planResult = clickPlan(visibleLink.target, `Going to "${visibleLink.label}" to open ${label}.`);
+          } else if (options?.navigateToUrl) {
+            syntheticNavigation = { kind: 'url', url: visited.url, label: visited.title ?? label };
+            isCrossPageRouteAction = true;
+            crossState.hops++;
+            crossState.routePath.push(visited.title ?? visited.url);
+            planResult = syntheticPlan(`Going back to the page where I saw ${label}.`);
+          }
+        }
+      }
+
+      // 2) Deterministic route scoring over grounded candidates.
+      if (!planResult) {
+        const candidates = scoreRouteCandidates(safePage, availableTargets, {
+          label,
+          contextTerms: options?.contextTerms,
+          routeHint: options?.routeHint,
+          visitedKeys: crossState.visitedKeys,
+          triedKeys: crossState.triedKeys,
+        });
+        const decision = decideRoute(candidates);
+        let chosen: RouteCandidate | undefined;
+        let alternatives: readonly RouteCandidate[] = [];
+        if (decision.kind === 'route') {
+          chosen = decision.candidate;
+          alternatives = decision.alternatives;
+        } else if (
+          candidates[0] && candidates[0].score >= 14 &&
+          crossState.stack.some((f) => f.returned && f.pageKey === currentKey &&
+            f.alternatives.some((a) => a.destinationKey === candidates[0]?.destinationKey))
+        ) {
+          // Backtracked to this page: try its next known alternative.
+          chosen = candidates[0];
+          alternatives = candidates.slice(1, 4);
+        } else if (candidates.length) {
+          // Local-model fallback among grounded candidates only.
+          chosen = await chooseRouteWithModel(label, candidates, options);
+          if (chosen) {
+            alternatives = candidates.filter((c) => c !== chosen).slice(0, 3);
+          }
+        }
+
+        if (chosen) {
+          crossState.triedKeys.add(`${currentKey}|${chosen.destinationKey}`);
+          crossState.stack.push({
+            pageKey: currentKey,
+            alternatives: alternatives.map((a) => ({
+              label: a.label, href: a.href, destinationKey: a.destinationKey, score: a.score,
+            })),
+          });
+          crossState.hops++;
+          crossState.routePath.push(chosen.label);
+          isCrossPageRouteAction = true;
+          planResult = clickPlan(chosen.target, `Looking for ${label} via "${chosen.label}".`);
+        } else if (decision.kind === 'ambiguous' && crossState.stack.length === 0) {
+          return clarification(
+            ambiguousRouteQuestion(label, decision.candidates),
+            decision.candidates.map((c) => c.label),
+          );
+        }
+      }
+
+      // 3) Safe site-search fallback, once per page.
+      if (!planResult && !crossState.searchTriedKeys.has(currentKey)) {
+        const search = findSearchRoute(safePage, availableTargets, label, options?.contextTerms);
+        if (search && crossState.hops < maxHops) {
+          crossState.searchTriedKeys.add(currentKey);
+          const created = createIntendedAction({
+            id: `intent_${search.target.observationId}_type`,
+            type: 'type',
+            target: search.target,
+            payload: { text: search.query, pressEnter: true, clearFirst: true },
+            timestamp: Date.now(),
+          });
+          if (created.success) {
+            crossState.hops++;
+            crossState.routePath.push('site search');
+            isCrossPageRouteAction = true;
+            planResult = {
+              status: 'ACTION',
+              planId: `plan_${goal.id}_step_${stepIndex}`,
+              action: created.action,
+              targetElementId: search.target.elementId,
+              rationale: `Searching this site for ${label}.`,
+            };
+          }
+        }
+      }
+
+      // 4) Backtrack, else ask one plain clarification (pending goal kept
+      // by the popup so the answer resumes this goal).
+      if (!planResult) {
+        planResult = tryBacktrack();
+        if (!planResult) return clarification(noRouteQuestion(label));
+      }
+      if (planResult && isCrossPageRouteAction) crossState.actions++;
     }
   }
   if (!planResult) {
@@ -2708,10 +3069,42 @@ async function runOneStep(
   });
 
   const preExecEpoch = tracker?.epoch ?? 0;
-  const execResult = await executeAction(
-    { action: actionToExecute, tabId },
-    { expectedEpoch: preExecEpoch, navigationTracker: tracker }
-  );
+  let execResult: ExecutionResult;
+  if (syntheticNavigation) {
+    // Cross-page direct/back navigation via service-worker callbacks;
+    // destination was validated same-origin before this point.
+    let navigated = false;
+    try {
+      navigated = syntheticNavigation.kind === 'url'
+        ? Boolean(await options?.navigateToUrl?.(syntheticNavigation.url))
+        : Boolean(await options?.navigateBack?.());
+      if (navigated && tracker) await tracker.waitForReady();
+    } catch {
+      navigated = false;
+    }
+    execResult = navigated
+      ? {
+          success: true,
+          actionType: 'click',
+          elementId: actionToExecute.target.elementId,
+          actionId: actionToExecute.id,
+          timestamp: Date.now(),
+        }
+      : {
+          success: false,
+          actionType: 'click',
+          elementId: actionToExecute.target.elementId,
+          actionId: actionToExecute.id,
+          reason: 'EXECUTION_ERROR',
+          message: 'Navigation did not complete',
+          timestamp: Date.now(),
+        };
+  } else {
+    execResult = await executeAction(
+      { action: actionToExecute, tabId },
+      { expectedEpoch: preExecEpoch, navigationTracker: tracker }
+    );
+  }
 
   const navigationTriggered = tracker !== undefined && (
     tracker.isStale(preExecEpoch) ||
@@ -2762,7 +3155,7 @@ async function runOneStep(
   } else {
     verificationSummary = {
       verified: false,
-      message: `Execution failed: ${execResult.reason ?? 'unknown'}`
+      message: `Execution failed: ${('reason' in execResult ? execResult.reason : undefined) ?? 'unknown'}`
     };
     onProgress?.({
       runId,
@@ -2781,7 +3174,7 @@ async function runOneStep(
     success: effectiveSuccess,
     actionType: execResult.actionType ?? actionToExecute.type,
     elementId: execResult.elementId ?? actionToExecute.target.elementId,
-    reason: !effectiveSuccess ? execResult.reason : undefined
+    reason: !effectiveSuccess && 'reason' in execResult ? execResult.reason : undefined
   };
 
   onProgress?.({
@@ -2819,6 +3212,17 @@ async function runOneStep(
       )
     : { satisfied: false, rationale: 'Action effect was not verified' };
 
+  // Cross-page route/search/direct hops are progress, not goal completion,
+  // even though the URL changed. Completion requires the target itself.
+  let completed = goalCheck.satisfied;
+  if (isCrossPageRouteAction) {
+    completed = false;
+  } else if (openSectionGoal && effectiveSuccess && afterPage) {
+    const afterTargets = buildAvailableTargets(afterPage, [], undefined);
+    const afterCandidate = findOpenSectionCandidate(afterPage, afterTargets, openSectionGoal.label);
+    if (afterCandidate?.alreadyExpanded) completed = true;
+  }
+
   return {
     step: {
       stepIndex,
@@ -2827,7 +3231,7 @@ async function runOneStep(
       execution: execSummary,
       verification: verificationSummary
     },
-    completed: goalCheck.satisfied,
+    completed,
     failed: !effectiveSuccess,
     // Forward the resolved action so the outer loop can record it in history.
     // Only set on execution success; text payload is never stored (privacy boundary).
@@ -2921,7 +3325,19 @@ export async function runDemoAgentWithProvider(
   let lastActionSignature: string | undefined = undefined;
   let consecutiveSameActionCount = 0;
 
-  const stepBudget = options?.maxSteps ?? calculateDynamicStepBudget(taskPlan);
+  const openGoal = parseOpenSectionGoal(goalDescription);
+  const crossPageState = openGoal
+    ? (options?.crossPageState ?? createCrossPageState(options))
+    : undefined;
+  const crossExtras = () => crossPageState
+    ? {
+        routePath: [...crossPageState.routePath],
+        visitedPages: [...crossPageState.visitedPages],
+      }
+    : {};
+  // Cross-page search needs hops + backtracks + final open steps.
+  const stepBudget = options?.maxSteps ??
+    (openGoal ? 12 : calculateDynamicStepBudget(taskPlan));
   console.log(`[NexVision DemoRunner] Dynamic step budget: ${stepBudget} (phases: ${taskPlan?.phases.length ?? 0})`);
 
   for (let stepIndex = 0; stepIndex < stepBudget; stepIndex++) {
@@ -3003,7 +3419,7 @@ export async function runDemoAgentWithProvider(
       } : undefined
     };
 
-    const { step, completed, failed, executedAction, phaseMilestoneResult } = await runOneStep(
+    const { step, completed, failed, executedAction, phaseMilestoneResult, clarification } = await runOneStep(
       tabId,
       windowId,
       goal,
@@ -3015,11 +3431,27 @@ export async function runDemoAgentWithProvider(
       {
         ...options,
         phaseState,
-        navigationTracker: tracker
+        navigationTracker: tracker,
+        crossPageState
       }
     );
 
     steps.push(step);
+
+    if (clarification) {
+      return {
+        status: 'NEEDS_CLARIFICATION',
+        steps,
+        totalSteps: steps.length,
+        message: clarification.question,
+        clarificationQuestion: clarification.question,
+        clarificationOptions: clarification.options,
+        recovery: decideRecovery({ outcome: 'no_change', attempt: stepIndex, maxAttempts: MAX_PHASE_RETRIES }),
+        navigationCount: tracker?.navigationCount,
+        recoveryCount: tracker?.recoveryCount,
+        ...crossExtras(),
+      };
+    }
 
     if (failed) {
       const reason = step.plan.rationale ?? 'Unknown failure';
@@ -3043,7 +3475,8 @@ export async function runDemoAgentWithProvider(
           failedTargetIds: step.execution?.elementId ? [step.execution.elementId] : [],
         }),
         navigationCount: tracker?.navigationCount,
-        recoveryCount: tracker?.recoveryCount
+        recoveryCount: tracker?.recoveryCount,
+        ...crossExtras(),
       };
     }
 
@@ -3238,9 +3671,14 @@ export async function runDemoAgentWithProvider(
           status: 'COMPLETED',
           steps,
           totalSteps: steps.length,
-          message: step.plan.rationale ?? 'Goal completed',
+          message: openGoal && crossPageState && crossPageState.hops > 0
+            ? (step.plan.rationale?.includes('already open')
+                ? step.plan.rationale
+                : `Opened ${openGoal.label}.`)
+            : (step.plan.rationale ?? 'Goal completed'),
           navigationCount: tracker?.navigationCount,
-          recoveryCount: tracker?.recoveryCount
+          recoveryCount: tracker?.recoveryCount,
+          ...crossExtras(),
         };
       }
     }
@@ -3250,10 +3688,19 @@ export async function runDemoAgentWithProvider(
     status: 'MAX_STEPS_REACHED',
     steps,
     totalSteps: steps.length,
-    message: `Reached maximum of ${stepBudget} steps`,
+    message: openGoal
+      ? `I couldn't find ${openGoal.label} from here. Which page or section should I look in?`
+      : `Reached maximum of ${stepBudget} steps`,
+    ...(openGoal
+      ? {
+          clarificationQuestion:
+            `I couldn't find ${openGoal.label} from here. Which page or section should I look in?`,
+        }
+      : {}),
     recovery: decideRecovery({ outcome: 'no_change', attempt: steps.length, maxAttempts: MAX_PHASE_RETRIES }),
     navigationCount: tracker?.navigationCount,
-    recoveryCount: tracker?.recoveryCount
+    recoveryCount: tracker?.recoveryCount,
+    ...crossExtras(),
   };
   } finally {
     if (ownsTracker && tracker) {

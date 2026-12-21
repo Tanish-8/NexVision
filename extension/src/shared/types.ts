@@ -357,6 +357,12 @@ export interface StartAgentRequest {
   readonly windowId?: number;
   /** Optional caller-assigned run ID to ensure immediate client-server event synchronization. */
   readonly runId?: string;
+  /** Cross-page route scoring context terms from conversation memory. */
+  readonly contextTerms?: readonly string[];
+  /** User's clarification answer / preferred route hint. */
+  readonly routeHint?: string;
+  /** Local visited-page memory (sanitized origin+path + labels). */
+  readonly visitedPages?: readonly import('../assistant/conversationState.js').VisitedPageMemory[];
 }
 
 /** Acknowledgment payload returned immediately when starting an agent run. */

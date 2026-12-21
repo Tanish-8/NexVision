@@ -52,6 +52,79 @@ import {
 } from './chatContext.js';
 import { executeChatResearch } from './chatResearcher.js';
 import { TabNavigationTracker, createTabNavigationTracker } from './navigationTracker.js';
+import { extractVisitedLabels } from './crossPageOpen.js';
+import {
+  mergeVisitedPages,
+  sanitizeVisitedPage,
+  type VisitedPageMemory,
+} from '../assistant/conversationState.js';
+import {
+  deserializePopupState,
+  serializePopupState,
+  POPUP_STORAGE_KEY,
+} from '../popup/persistence.js';
+
+/** Persists visited-page memory into the popup's local storage record. */
+async function persistVisitedPages(pages: readonly VisitedPageMemory[]): Promise<void> {
+  try {
+    const area = (globalThis as any).chrome?.storage?.local;
+    if (!area?.get || !area?.set) return;
+    const stored = await area.get(POPUP_STORAGE_KEY);
+    const persisted = deserializePopupState(stored?.[POPUP_STORAGE_KEY]);
+    const assistantState = mergeVisitedPages(persisted.assistantState, pages);
+    await area.set({
+      [POPUP_STORAGE_KEY]: serializePopupState(persisted.messages, assistantState),
+    });
+  } catch {
+    // Storage unavailable: visited memory simply will not persist.
+  }
+}
+
+async function recordVisitedPage(page: PageRepresentation): Promise<void> {
+  const clean = sanitizeVisitedPage({
+    url: page.metadata?.url,
+    title: page.metadata?.title,
+    labels: extractVisitedLabels(page),
+    visitedAt: Date.now(),
+  });
+  if (clean) await persistVisitedPages([clean]);
+}
+
+function crossPageOptions(
+  tabId: number,
+  payload?: { contextTerms?: readonly string[]; routeHint?: string; visitedPages?: readonly VisitedPageMemory[] },
+) {
+  return {
+    contextTerms: (payload?.contextTerms ?? []).slice(0, 40),
+    routeHint: payload?.routeHint?.slice(0, 120),
+    visitedPages: (payload?.visitedPages ?? [])
+      .map((p) => sanitizeVisitedPage(p))
+      .filter((p): p is VisitedPageMemory => Boolean(p))
+      .slice(-30),
+    onVisitedPagesUpdated: (pages: readonly VisitedPageMemory[]) => {
+      void persistVisitedPages(pages);
+    },
+    navigateToUrl: async (url: string): Promise<boolean> => {
+      try {
+        const target = new URL(url);
+        const tab = await chrome.tabs.get(tabId);
+        if (!tab?.url || new URL(tab.url).origin !== target.origin) return false;
+        await chrome.tabs.update(tabId, { url: `${target.origin}${target.pathname}` });
+        return true;
+      } catch {
+        return false;
+      }
+    },
+    navigateBack: async (): Promise<boolean> => {
+      try {
+        await chrome.tabs.goBack(tabId);
+        return true;
+      } catch {
+        return false;
+      }
+    },
+  };
+}
 
 
 export const router = new MessageRouter();
@@ -610,8 +683,11 @@ router.register<StartAgentRequest>(MessageType.START_AGENT_REQUEST, async (
             broadcastEvent(MessageType.AGENT_PROGRESS_EVENT, progress);
           },
           runId,
-          { navigationTracker: tracker }
+          { navigationTracker: tracker, ...crossPageOptions(tabId, payload) }
         );
+        if (result.visitedPages?.length) {
+          await persistVisitedPages(result.visitedPages);
+        }
 
         if (currentAgentRun && currentAgentRun.runId === runId) {
           currentAgentRun.active = false;
@@ -721,8 +797,11 @@ router.register<RunAgentStepRequest>(MessageType.RUN_AGENT_STEP_REQUEST, async (
         domProvider,
         undefined,
         undefined,
-        { navigationTracker: tracker }
+        { navigationTracker: tracker, ...crossPageOptions(activeTab.id, payload as any) }
       );
+      if (result.visitedPages?.length) {
+        await persistVisitedPages(result.visitedPages);
+      }
 
       return { success: true, data: result };
     } finally {
@@ -849,6 +928,7 @@ router.register<ChatRequest>(MessageType.CHAT_REQUEST, async (
         if (rawPage) {
           // Privacy boundary: sanitize all textual content before LLM exposure
           const sanitized = sanitizePageRepresentation(rawPage);
+          void recordVisitedPage(sanitized.pageRepresentation);
           pageContextText = buildPageChatContext(sanitized.pageRepresentation);
           if (!tabTitle && sanitized.pageRepresentation.metadata?.title) {
             tabTitle = sanitized.pageRepresentation.metadata.title;

@@ -11,22 +11,103 @@ import {
   type CompiledGoal,
 } from './intentRouter.js';
 
+/**
+ * Small local visited-page memory used only as a cross-page route hint.
+ * Stores origin+path (never query/fragment), title, and visible
+ * section/item labels seen on that page. No page dumps or screenshots.
+ */
+export interface VisitedPageMemory {
+  /** Sanitized origin + pathname, e.g. https://example.org/prep/sheet */
+  readonly url: string;
+  readonly title?: string;
+  readonly labels: readonly string[];
+  readonly visitedAt: number;
+}
+
 export interface ConversationState {
   readonly sessionGoal?: string;
   readonly entities: readonly AssistantEntityRef[];
   readonly preferences: Readonly<Record<string, string>>;
   readonly completedSteps: readonly string[];
   readonly pendingGoal?: CompiledGoal;
+  readonly visitedPages: readonly VisitedPageMemory[];
   readonly summary: string;
   readonly turnCount: number;
 }
 
 export function createConversationState(): ConversationState {
-  return { entities: [], preferences: {}, completedSteps: [], summary: '', turnCount: 0 };
+  return {
+    entities: [], preferences: {}, completedSteps: [], visitedPages: [],
+    summary: '', turnCount: 0,
+  };
 }
 
 const MAX_ENTITIES = 20;
 const MAX_STEPS = 20;
+export const MAX_VISITED_PAGES = 30;
+export const MAX_VISITED_LABELS = 30;
+
+/** Origin+path only; query strings and fragments are never stored. */
+export function sanitizeVisitedUrl(raw: string | undefined): string | undefined {
+  if (!raw) return undefined;
+  try {
+    const url = new URL(raw);
+    if (url.protocol !== 'http:' && url.protocol !== 'https:') return undefined;
+    return `${url.origin}${url.pathname}`;
+  } catch {
+    return undefined;
+  }
+}
+
+function cleanVisitedLabel(label: unknown): string | undefined {
+  if (typeof label !== 'string') return undefined;
+  const clean = label.replace(/\s+/g, ' ').trim().slice(0, 80);
+  return clean.length >= 2 ? clean : undefined;
+}
+
+export function sanitizeVisitedPage(page: Partial<VisitedPageMemory> | undefined): VisitedPageMemory | undefined {
+  const url = sanitizeVisitedUrl(page?.url);
+  if (!url) return undefined;
+  const labels = [...new Set(
+    (Array.isArray(page?.labels) ? page.labels : [])
+      .map(cleanVisitedLabel)
+      .filter((l): l is string => Boolean(l)),
+  )].slice(0, MAX_VISITED_LABELS);
+  return {
+    url,
+    ...(typeof page?.title === 'string' && page.title.trim()
+      ? { title: page.title.replace(/\s+/g, ' ').trim().slice(0, 120) }
+      : {}),
+    labels,
+    visitedAt: typeof page?.visitedAt === 'number' ? page.visitedAt : Date.now(),
+  };
+}
+
+export function rememberVisitedPage(
+  state: ConversationState,
+  page: Partial<VisitedPageMemory>,
+): ConversationState {
+  const clean = sanitizeVisitedPage(page);
+  if (!clean) return state;
+  const existing = state.visitedPages.find((p) => p.url === clean.url);
+  const merged: VisitedPageMemory = {
+    ...clean,
+    title: clean.title ?? existing?.title,
+    labels: [...new Set([...(existing?.labels ?? []), ...clean.labels])]
+      .slice(0, MAX_VISITED_LABELS),
+  };
+  const rest = state.visitedPages.filter((p) => p.url !== clean.url);
+  return { ...state, visitedPages: [...rest, merged].slice(-MAX_VISITED_PAGES) };
+}
+
+export function mergeVisitedPages(
+  state: ConversationState,
+  pages: readonly Partial<VisitedPageMemory>[] | undefined,
+): ConversationState {
+  let next = state;
+  for (const page of pages ?? []) next = rememberVisitedPage(next, page);
+  return next;
+}
 
 export function rememberEntities(
   state: ConversationState,
@@ -144,6 +225,12 @@ export function deserializeState(raw: string): ConversationState {
            (parsed.pendingGoal as CompiledGoal).route === 'confirm')
         ? (parsed.pendingGoal as CompiledGoal)
         : undefined,
+      visitedPages: Array.isArray(parsed.visitedPages)
+        ? parsed.visitedPages
+            .map((p) => sanitizeVisitedPage(p as Partial<VisitedPageMemory>))
+            .filter((p): p is VisitedPageMemory => Boolean(p))
+            .slice(-MAX_VISITED_PAGES)
+        : [],
       summary: typeof parsed.summary === 'string' ? parsed.summary : '',
       turnCount: typeof parsed.turnCount === 'number' ? parsed.turnCount : 0,
     };

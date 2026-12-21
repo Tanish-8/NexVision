@@ -22,7 +22,7 @@ import type {
 import type { DemoStep } from '../background/demoRunner.js';
 import { routeInstruction, type CompiledGoal, type AssistantEntityRef } from '../assistant/intentRouter.js';
 import {
-  createConversationState, recordTurn, type ConversationState,
+  createConversationState, recordTurn, mergeVisitedPages, type ConversationState,
 } from '../assistant/conversationState.js';
 import { composeAnswer, composeClarification, composeConfirmation } from '../assistant/responseComposer.js';
 import {
@@ -123,6 +123,8 @@ const sessionMessages: ChatMessage[] = [];
 const processedTerminalRuns = new Set<string>();
 let assistantState: ConversationState = createConversationState();
 let pendingCompiled: CompiledGoal | null = null;
+/** Cross-page clarification awaiting a route answer; goal is preserved. */
+let pendingCrossPageGoal: string | null = null;
 let voiceState: VoiceState = 'idle';
 let voiceRepliesEnabled = false;
 let mediaRecorder: MediaRecorder | null = null;
@@ -144,13 +146,22 @@ function persistChatSoon(): void {
 /** Restores chat + conversation state saved in chrome.storage.local. */
 export async function restorePersistedChat(): Promise<void> {
   const persisted = await popupStorage.load();
-  if (!persisted.messages.length && persisted.assistantState.turnCount === 0) return;
+  if (!persisted.messages.length && persisted.assistantState.turnCount === 0 &&
+      !persisted.assistantState.visitedPages.length) return;
   restoringPersistedChat = true;
   try {
     sessionMessages.length = 0;
     sessionMessages.push(...persisted.messages);
     assistantState = persisted.assistantState;
-    pendingCompiled = assistantState.pendingGoal ?? null;
+    const pending = assistantState.pendingGoal;
+    if (pending?.route === 'clarify' &&
+        /possible places for|couldn't find .* from here/i.test(pending.clarificationQuestion ?? '')) {
+      // Cross-page route clarification: resume with answer as route hint.
+      pendingCrossPageGoal = pending.original;
+      pendingCompiled = null;
+    } else {
+      pendingCompiled = pending ?? null;
+    }
     const els = getDomElements();
     if (els.messagesList) els.messagesList.innerHTML = '';
     if (els.welcomeCard && persisted.messages.length) els.welcomeCard.style.display = 'none';
@@ -166,6 +177,7 @@ export async function clearChat(): Promise<void> {
   processedTerminalRuns.clear();
   assistantState = createConversationState();
   pendingCompiled = null;
+  pendingCrossPageGoal = null;
   activeRunId = null;
   const els = getDomElements();
   if (els.messagesList) els.messagesList.innerHTML = '';
@@ -183,7 +195,9 @@ export function formatTaskResultText(status: string, message: string, goal = '')
     .replace(/\belem-\d+\b/g, 'that element')
     .replace(/\s+/g, ' ')
     .trim();
+  if (status === 'NEEDS_CLARIFICATION') return clean;
   if (status === 'COMPLETED') {
+    if (/^opened\b/i.test(clean)) return clean;
     const detail = clean.replace(/^whole goal verified:\s*/i, '').replace(/\s+and verified$/i, '');
     return detail && !/^(goal|task) (completed|satisfied)/i.test(detail) ? `Done — ${detail}` : 'Done.';
   }
@@ -208,6 +222,7 @@ export function _resetStateForTesting(): void {
   processedTerminalRuns.clear();
   assistantState = createConversationState();
   pendingCompiled = null;
+  pendingCrossPageGoal = null;
   modeOverride = null;
   voiceState = 'idle';
   voiceRepliesEnabled = false;
@@ -622,7 +637,31 @@ function setThinking(active: boolean, statusText?: string): void {
 // Browser Task Submission Handler
 // ---------------------------------------------------------------------------
 
-export async function submitTask(goalDescription: string, displayText?: string): Promise<void> {
+/** Route-scoring context from conversation memory + recent messages. */
+function routeContextTerms(): string[] {
+  const stop = new Set(['the', 'and', 'for', 'with', 'this', 'that', 'page', 'open', 'section', 'wala', 'kholo']);
+  const texts = [
+    assistantState.sessionGoal ?? '',
+    ...assistantState.entities.map((e) => e.title),
+    ...assistantState.completedSteps,
+    ...assistantState.visitedPages.map((p) => p.title ?? ''),
+    ...sessionMessages.slice(-6).map((m) => m.text),
+  ];
+  const terms = new Set<string>();
+  for (const text of texts) {
+    for (const term of text.toLowerCase().replace(/[^a-z0-9 ]/g, ' ').split(/\s+/)) {
+      if (term.length >= 3 && !stop.has(term)) terms.add(term);
+      if (terms.size >= 40) return [...terms];
+    }
+  }
+  return [...terms];
+}
+
+export async function submitTask(
+  goalDescription: string,
+  displayText?: string,
+  routeHint?: string,
+): Promise<void> {
   const goal = goalDescription.trim() || 'Search for laptops under ₹50,000';
   const els = getDomElements();
 
@@ -697,7 +736,10 @@ export async function submitTask(goalDescription: string, displayText?: string):
           goalDescription: goal,
           tabId: activeTab?.id,
           windowId: activeTab?.windowId,
-          runId
+          runId,
+          contextTerms: routeContextTerms(),
+          ...(routeHint ? { routeHint } : {}),
+          visitedPages: assistantState.visitedPages,
         } satisfies StartAgentRequest
       );
 
@@ -826,6 +868,16 @@ function dispatchCompiled(compiled: CompiledGoal, displayText: string): void {
 export function handleUnifiedInstruction(rawText: string): void {
   const text = rawText.trim();
   if (!text) return;
+
+  // Answering a cross-page route clarification? Resume the preserved
+  // goal with the answer as a route hint.
+  if (pendingCrossPageGoal) {
+    const goal = pendingCrossPageGoal;
+    pendingCrossPageGoal = null;
+    assistantState = recordTurn(assistantState, { user: text });
+    submitTask(goal, text, text);
+    return;
+  }
 
   // Answering a confirmation?
   if (pendingCompiled?.route === 'confirm') {
@@ -1245,6 +1297,36 @@ export function handleCompleted(event: AgentCompletedEvent): void {
   }
 
   const isCompleted = event.result.status === 'COMPLETED';
+  if (event.result.visitedPages?.length) {
+    assistantState = mergeVisitedPages(assistantState, event.result.visitedPages);
+  }
+  if (event.result.status === 'NEEDS_CLARIFICATION') {
+    const goalMsg = sessionMessages.find(
+      (m) => m.taskData && m.taskData.runId === event.runId,
+    );
+    pendingCrossPageGoal = goalMsg?.taskData?.goal ?? null;
+    if (pendingCrossPageGoal) {
+      // Persist the pending goal so the answer resumes it after reopen.
+      assistantState = recordTurn(assistantState, {
+        user: pendingCrossPageGoal,
+        compiled: {
+          original: pendingCrossPageGoal,
+          normalized: pendingCrossPageGoal.toLowerCase(),
+          route: 'clarify',
+          goal: pendingCrossPageGoal,
+          constraints: {},
+          slots: {},
+          missing: ['route'],
+          clarificationQuestion: event.result.clarificationQuestion ?? event.result.message,
+          requiresConfirmation: false,
+          risk: 'low',
+          confidence: 1,
+          successCriteria: [],
+          rationale: 'Cross-page route clarification',
+        },
+      });
+    }
+  }
 
   const activeMsg = sessionMessages.find(
     m => m.taskData && (m.taskData.runId === event.runId || (activeRunId && m.taskData.runId === activeRunId))

@@ -47,6 +47,28 @@ intent router + goal compiler   extension/src/assistant/intentRouter.ts
   planning call. Invalid type-on-button planner proposals are repaired to
   clicks for open/select goals, one planning phase is capped at 30s
   (decomposition 15s), and task failures show one plain-language message.
+- **Cross-page opening.** If the named section is not on the current page
+  (e.g. *"Arrays wala section kholo"* from a dashboard), NexVision searches
+  for it with bounded same-site navigation: at most 4 navigation hops plus
+  the final open, a 75s overall deadline, visited/tried-route loop
+  prevention, and backtracking to alternative routes. Routes are scored
+  deterministically from grounded visible links/nav/cards (target terms,
+  conversation context, href path terms, weak container terms); the local
+  model is only a timeout-capped (8s) fallback that chooses among grounded
+  candidates and never invents URLs or elements. A clearly-present site
+  search box may be used as a fallback. Risky labels (pay/delete/logout/
+  upgrade/…) and external-origin links are excluded by default; ambiguous
+  or missing routes ask one plain clarification and preserve the pending
+  goal so the answer resumes it. Each hop re-perceives and verifies with
+  the M1 navigation/epoch tracker.
+- **Visited-page memory.** Pages perceived during chat/tasks are remembered
+  locally as sanitized origin+path (never query/fragment), title, and up to
+  30 visible section/item labels, capped at 30 pages in the same
+  `chrome.storage.local` record. It is only a route hint: if the target was
+  seen on a known same-origin page, NexVision goes there directly (visible
+  link or safe same-origin navigation) and verifies on arrival. The trash
+  button clears it with the chat. No page dumps, screenshots, or secrets
+  are stored.
 - **Reliability decisions.** `reliability.ts` decides recovery after a failed
   or unchanged action: re-perceive, wait for the page to settle, try the next
   grounded candidate, ask the user, confirm, or stop — never repeat a failed
@@ -102,6 +124,10 @@ Then use the mic button in the NexVision popup. No account or API key needed.
 - Voice needs the local whisper.cpp server running; transcription quality
   depends on the whisper model you choose.
 - Chat/conversation memory persists locally across popup reopen (capped, clearable); it is not synced anywhere.
+- Cross-page opening is same-site only by default and bounded (4 hops);
+  sections behind login walls, external sites, or ambiguous navigation
+  will ask for clarification instead of guessing. Already-open detection
+  relies on `aria-expanded`/state, not visual inference.
 - Browser tasks remain bounded (few steps, `click`/`type`/`focus`).
 
 ## Test
