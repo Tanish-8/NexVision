@@ -113,13 +113,14 @@ NexVision requests the minimal set of Manifest V3 permissions:
 
 ```json
 {
-  "permissions": ["activeTab", "scripting"],
+  "permissions": ["activeTab", "scripting", "storage"],
   "host_permissions": ["<all_urls>"]
 }
 ```
 
 - **`activeTab`**: Grants temporary host access to the active tab when the user invokes the extension. Prevents background sniffing of inactive tabs.
 - **`scripting`**: Required for programmatic content script recovery (`chrome.scripting.executeScript`) when an existing page loses connection to the extension.
+- **`storage`**: Persists only the popup chat (capped at 50 messages), conversation state, and a small visited-page route memory (max 30 pages: sanitized origin+path without query/fragment, title, and up to 30 visible section/item labels) in `chrome.storage.local` so reopening the popup restores the conversation and cross-page opening can return to a page where a section was seen. On-device only; raw page dumps, screenshots, and research evidence are never stored; the popup trash button clears all of it.
 - **`<all_urls>`**: Necessary for DOM perception and research automation across web domains.
 - **Omitted Permissions**:
   - `cookies`: **NOT requested**. Cookies are never inspected or harvested.

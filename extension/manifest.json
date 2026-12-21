@@ -3,7 +3,7 @@
   "name": "NexVision AI",
   "version": "0.1.0",
   "description": "Privacy-first on-device AI browser assistant.",
-  "permissions": ["activeTab", "scripting"],
+  "permissions": ["activeTab", "scripting", "storage"],
   "host_permissions": ["<all_urls>"],
   "background": {
     "service_worker": "background/service-worker.js",

@@ -28,6 +28,12 @@
           <span id="ai-status-text">Checking…</span>
         </div>
 
+        <button id="clear-chat-btn" class="icon-btn" title="Clear chat and local conversation memory" aria-label="Clear chat" type="button">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M3 6h18"></path><path d="M8 6V4h8v2"></path><path d="M19 6l-1 14H6L5 6"></path>
+          </svg>
+        </button>
+
         <!-- Toggle Page Inspector Drawer -->
         <button id="toggle-inspector-btn" class="icon-btn" title="Toggle Page Inspector" aria-label="Toggle Page Inspector">
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
@@ -38,8 +44,9 @@
       </div>
     </header>
 
-    <!-- Mode Selector: Segmented Control -->
-    <div class="mode-switcher">
+    <!-- Advanced override only: the unified assistant routes automatically -->
+    <div class="mode-switcher" title="Advanced override — normally you don't need to choose">
+      <span class="mode-switcher-label">Advanced override</span>
       <div class="segmented-control" role="tablist">
         <button id="mode-chat-btn" class="mode-btn active" role="tab" aria-selected="true" type="button">
           <span class="mode-icon">💬</span> Chat
@@ -56,7 +63,7 @@
       <div id="welcome-card" class="welcome-card">
         <div class="welcome-title">Welcome to NexVision AI</div>
         <div class="welcome-desc" id="welcome-desc">
-          Ask me questions or give me instructions to interact with the current webpage. I'll understand the page, protect sensitive information, and execute supported tasks locally.
+          Ask or tell me what to do in your own words — type or speak. I'll answer, research, or act on this page, locally and privately.
         </div>
         <div id="welcome-tags" class="welcome-tags" style="display: none;"></div>
       </div>
@@ -105,18 +112,26 @@
           id="chat-input"
           class="chat-input"
           rows="1"
-          placeholder="Ask anything or describe a browser task..."
+          placeholder="Ask or tell me what to do — in your own words..."
           aria-label="Chat or task prompt"
         ></textarea>
+        <button id="mic-btn" class="voice-btn" type="button" aria-label="Speak (local voice)" aria-pressed="false" title="Speak (local voice, stays on this device)">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" y1="19" x2="12" y2="23"/></svg>
+        </button>
+        <button id="voice-cancel-btn" class="voice-btn voice-cancel" type="button" aria-label="Cancel voice" style="display: none;" title="Cancel voice">✕</button>
+        <button id="speaker-btn" class="voice-btn" type="button" aria-label="Toggle voice replies" aria-pressed="false" title="Voice replies off — click to hear short spoken answers">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5" fill="currentColor" stroke="none"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/></svg>
+        </button>
         <button id="send-btn" class="send-btn" type="button" aria-label="Send message">
           <svg viewBox="0 0 24 24">
             <path d="M2.01 21L23 12 2.01 3 2 10l15 2-15 2z"/>
           </svg>
         </button>
       </div>
+      <div id="voice-status" class="voice-status" role="status" aria-live="polite"></div>
       <div class="input-footer">
-        <span id="mode-badge" class="mode-badge">💬 Chat Mode</span>
-        <span>Enter to send · Shift+Enter for newline</span>
+        <span id="mode-badge" class="mode-badge">✨ Unified assistant · local only</span>
+        <span>Enter to send · mic for local voice</span>
       </div>
     </footer>
 

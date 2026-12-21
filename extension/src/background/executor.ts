@@ -24,6 +24,7 @@ import {
 } from '../shared/types.js';
 import { validateIntendedAction, type ActionType, type IntendedAction } from '../shared/actions.js';
 import { sendToTab } from '../shared/messaging.js';
+import { isTaskCancelledError, raceWithAbort, throwIfCancelled } from './taskControl.js';
 
 /** Default timeout for content-script execution IPC in milliseconds. */
 export const DEFAULT_EXECUTION_TIMEOUT_MS = 5000;
@@ -157,6 +158,34 @@ export async function executeAction(
 
   const action = validation.action;
 
+  // Task cancellation: never dispatch an action for a stopped task.
+  throwIfCancelled(options?.signal);
+
+  // Stale Epoch / Navigation Invalidation Guard (M1 Requirement B)
+  if (options?.navigationTracker && options.expectedEpoch !== undefined) {
+    if (options.navigationTracker.isClosed) {
+      return makeFailure(
+        'TAB_NOT_FOUND',
+        'Tab was closed before action could be executed',
+        action
+      );
+    }
+    if (options.navigationTracker.isRestricted) {
+      return makeFailure(
+        'EXECUTION_ERROR',
+        `Cannot execute action on restricted browser page (${options.navigationTracker.currentUrl ?? 'unknown'})`,
+        action
+      );
+    }
+    if (options.navigationTracker.isStale(options.expectedEpoch)) {
+      return makeFailure(
+        'TARGET_NOT_FOUND',
+        'Page navigated before action could be executed; target element was invalidated',
+        action
+      );
+    }
+  }
+
   // 2. Tab Safety & Resolution
   const tabResolution = await resolveAndValidateTab(request.tabId);
   if (!tabResolution.success) {
@@ -169,6 +198,19 @@ export async function executeAction(
   }
 
   const { tabId } = tabResolution;
+
+  throwIfCancelled(options?.signal);
+
+  // Double check epoch after tab resolution
+  if (options?.navigationTracker && options.expectedEpoch !== undefined) {
+    if (options.navigationTracker.isStale(options.expectedEpoch)) {
+      return makeFailure(
+        'TARGET_NOT_FOUND',
+        'Page navigated before action dispatch; target element was invalidated',
+        action
+      );
+    }
+  }
 
   // 3. Dispatch execution IPC to content script with timeout
   const timeoutMs = options?.timeoutMs ?? DEFAULT_EXECUTION_TIMEOUT_MS;
@@ -188,8 +230,24 @@ export async function executeAction(
 
   let response: ExtensionResponse<ExecutionResult>;
   try {
-    response = await Promise.race([ipcPromise, timeoutPromise]);
+    // Cancellation races the IPC: an already-dispatched click may still
+    // land, but the stopped task takes no further actions.
+    response = await raceWithAbort(
+      Promise.race([ipcPromise, timeoutPromise]),
+      options?.signal,
+    );
   } catch (error) {
+    if (isTaskCancelledError(error)) throw error;
+    // If IPC transport dropped, check if navigation occurred during dispatch
+    if (options?.navigationTracker && options.expectedEpoch !== undefined) {
+      if (options.navigationTracker.isStale(options.expectedEpoch)) {
+        return makeFailure(
+          'TARGET_NOT_FOUND',
+          'Page navigated during action execution; target element was invalidated',
+          action
+        );
+      }
+    }
     return makeFailure(
       'EXECUTION_ERROR',
       error instanceof Error ? error.message : 'Action execution transport failed',

@@ -925,7 +925,7 @@ describe('demoRunner — runDemoAgentWithProvider integration', () => {
       expect(result.steps[1].plan.actionType).toBe('type');
     });
 
-    it('7. Unsatisfied goal continues until MAX_STEPS', async () => {
+    it('7. Unsatisfied goal repeating the same action with no page change stops instead of looping', async () => {
       mockProposeStepSpy.mockReset();
       mockProposeStepSpy.mockReturnValue({
         status: 'ACTION' as const,
@@ -946,9 +946,11 @@ describe('demoRunner — runDemoAgentWithProvider integration', () => {
         { verificationSettleMs: 0 }
       );
 
-      expect(result.status).toBe('MAX_STEPS_REACHED');
-      expect(result.totalSteps).toBe(MAX_STEPS);
-      expect(result.steps).toHaveLength(MAX_STEPS);
+      // No-progress guard: same click, identical page state, goal not
+      // satisfied -> stop plainly rather than burning the step budget.
+      expect(result.status).toBe('PLAN_FAILED');
+      expect(result.message).toContain("page didn't change");
+      expect(result.totalSteps).toBeLessThan(MAX_STEPS);
     });
 
     it('8. Completion state does not leak between independent runs', async () => {
@@ -999,8 +1001,9 @@ describe('demoRunner — runDemoAgentWithProvider integration', () => {
         'run-2-isolated',
         { verificationSettleMs: 0 }
       );
-      expect(run2.status).toBe('MAX_STEPS_REACHED');
-      expect(run2.totalSteps).toBe(MAX_STEPS);
+      expect(run2.status).toBe('PLAN_FAILED');
+      expect(run2.message).toContain("page didn't change");
+      expect(run2.totalSteps).toBeLessThan(MAX_STEPS);
     });
 
     it('9. No website-specific assumptions: works with arbitrary generic tag names and roles', () => {
@@ -2424,7 +2427,7 @@ describe('demoRunner — runDemoAgentWithProvider integration', () => {
       );
 
       expect(result.status).toBe('PLAN_FAILED');
-      expect(result.message).toMatch(/(Exceeded maximum retries|Repeated ineffective action)/);
+      expect(result.message).toMatch(/(Exceeded maximum retries|Repeated ineffective action|page didn't change)/);
       expect(result.totalSteps).toBeLessThanOrEqual(MAX_PHASE_RETRIES + 2);
     });
 

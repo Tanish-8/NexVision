@@ -429,6 +429,27 @@ body {
   border: 1px solid rgba(239, 68, 68, 0.3);
 }
 
+.task-badge.cancelled {
+  background: rgba(148, 163, 184, 0.15);
+  color: #94a3b8;
+  border: 1px solid rgba(148, 163, 184, 0.4);
+}
+
+.task-stop-btn {
+  font-size: 11px;
+  font-weight: 700;
+  padding: 3px 12px;
+  border-radius: var(--radius-full);
+  background: rgba(239, 68, 68, 0.15);
+  color: #fca5a5;
+  border: 1px solid rgba(239, 68, 68, 0.5);
+  cursor: pointer;
+}
+
+.task-stop-btn:hover {
+  background: rgba(239, 68, 68, 0.3);
+}
+
 /* Stepper for 6 Phases */
 .task-pipeline {
   display: flex;
@@ -739,3 +760,23 @@ body {
   from { transform: translateY(20px); opacity: 0; }
   to { transform: translateY(0); opacity: 1; }
 }
+
+/* NexVision 2.0 — unified assistant + local voice */
+.mode-switcher { opacity: 0.72; }
+.mode-switcher-label {
+  font-size: 9px; text-transform: uppercase; letter-spacing: 0.08em;
+  color: var(--text-dim); margin-right: 6px; align-self: center;
+}
+.voice-btn {
+  background: transparent; border: none; color: var(--text-dim);
+  width: 30px; height: 32px; border-radius: var(--radius-sm);
+  display: flex; align-items: center; justify-content: center;
+  cursor: pointer; flex-shrink: 0; font-size: 13px;
+}
+.voice-btn:hover { color: var(--text-primary); }
+.voice-btn svg { width: 16px; height: 16px; }
+.voice-btn.listening { color: #f87171; animation: voice-pulse 1.2s ease-in-out infinite; }
+.voice-btn.active { color: var(--accent-purple); }
+.voice-status { font-size: 10.5px; color: var(--text-dim); min-height: 0; padding: 0 2px; }
+.voice-status:not(:empty) { min-height: 14px; }
+@keyframes voice-pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.45; } }

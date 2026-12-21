@@ -20,6 +20,7 @@ import type {
   VisualObservation,
   VisualPerceptionAdapter
 } from './orchestrator.js';
+import { linkAbortSignal } from './taskControl.js';
 
 export interface LlamaVisionAdapterOptions {
   /** Host address. Default: '127.0.0.1' */
@@ -133,6 +134,7 @@ export class LlamaVisionAdapter implements VisualPerceptionAdapter {
     dimensions: { width: number; height: number };
     data?: ArrayBuffer | Uint8Array | string;
     format?: string;
+    signal?: AbortSignal;
   }): Promise<
     | { success: true; observations: VisualObservation[] }
     | { success: false; error: { code: string; message: string } }
@@ -183,8 +185,12 @@ export class LlamaVisionAdapter implements VisualPerceptionAdapter {
     };
 
     // 3. Dispatch HTTP request with dedicated timeout covering entire lifecycle (fetch + body read)
+    if (input.signal?.aborted) {
+      return { success: false, error: { code: 'CANCELLED', message: 'Stopped.' } };
+    }
     const endpoint = `${this.baseUrl}/v1/chat/completions`;
     const controller = new AbortController();
+    const unlinkSignal = linkAbortSignal(input.signal, controller);
     const timeoutId = setTimeout(() => {
       controller.abort();
     }, this.timeoutMs);
@@ -223,6 +229,9 @@ export class LlamaVisionAdapter implements VisualPerceptionAdapter {
           throw new Error('Response body parser unavailable');
         }
       } catch (parseError: unknown) {
+        if (input.signal?.aborted) {
+          return { success: false, error: { code: 'CANCELLED', message: 'Stopped.' } };
+        }
         if (controller.signal.aborted) {
           return {
             success: false,
@@ -253,6 +262,9 @@ export class LlamaVisionAdapter implements VisualPerceptionAdapter {
       }
       rawContent = content;
     } catch (fetchError: unknown) {
+      if (input.signal?.aborted) {
+        return { success: false, error: { code: 'CANCELLED', message: 'Stopped.' } };
+      }
       if (controller.signal.aborted) {
         return {
           success: false,
@@ -272,6 +284,7 @@ export class LlamaVisionAdapter implements VisualPerceptionAdapter {
       };
     } finally {
       clearTimeout(timeoutId);
+      unlinkSignal();
     }
 
     // 6. Strip code fences and parse structured JSON

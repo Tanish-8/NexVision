@@ -533,15 +533,16 @@ describe('Popup Unified Chat + Browser Task Interface', () => {
       expect(step.querySelector('.step-indicator')?.textContent).toContain('✓');
     }
 
-    // Verify duration and action count shown
+    // Verify one concise plain-language outcome in the task card
     const resultMsg = card.querySelector('.task-result-message') as HTMLElement;
     expect(resultMsg).not.toBeNull();
-    expect(resultMsg.textContent).toContain('2 actions');
-    expect(resultMsg.textContent).toContain('Whole goal verified');
+    expect(resultMsg.textContent).toContain('Done');
+    expect(resultMsg.textContent).toContain('latest Amazon transaction details opened');
+    expect(resultMsg.textContent).not.toContain('Whole goal verified');
 
-    // Verify actual final result displayed in conversation list
+    // No duplicate result bubble outside the task card
     const messagesList = document.getElementById('messages-list') as HTMLElement;
-    expect(messagesList.textContent).toContain('Whole goal verified: latest Amazon transaction details opened and verified');
+    expect(messagesList.querySelectorAll('.task-result-message')).toHaveLength(1);
 
     // Verify input and send buttons re-enabled
     const sendBtn = document.getElementById('send-btn') as HTMLButtonElement;
@@ -609,7 +610,8 @@ describe('Popup Unified Chat + Browser Task Interface', () => {
     expect(stepPlanning.classList.contains('failed')).toBe(true);
 
     const messagesList = document.getElementById('messages-list') as HTMLElement;
-    expect(messagesList.textContent).toContain('Execution error: No matching transaction found on page');
+    expect(messagesList.textContent).toContain("I couldn't finish that");
+    expect(messagesList.textContent).not.toContain('Execution error');
 
     const sendBtn = document.getElementById('send-btn') as HTMLButtonElement;
     expect(sendBtn.disabled).toBe(false);

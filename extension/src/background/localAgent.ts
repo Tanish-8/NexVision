@@ -46,6 +46,7 @@ import {
 } from '../shared/planner.js';
 
 import { stripMarkdownFences } from './llamaVisionAdapter.js';
+import { linkAbortSignal } from './taskControl.js';
 import { redactText, sanitizeUrl, REDACTION_TOKENS } from '../privacy/index.js';
 import { resolveRelativeDate } from '../shared/temporal.js';
 
@@ -1877,6 +1878,8 @@ export interface LocalLlamaChatClient {
     userPrompt: string;
     temperature?: number;
     maxTokens?: number;
+    /** Task cancellation signal; aborts the in-flight local model fetch. */
+    signal?: AbortSignal;
   }): Promise<
     | { success: true; content: string }
     | { success: false; error: { code: string; message: string } }
@@ -1919,12 +1922,17 @@ export class DefaultLocalLlamaChatClient implements LocalLlamaChatClient {
     userPrompt: string;
     temperature?: number;
     maxTokens?: number;
+    signal?: AbortSignal;
   }): Promise<
     | { success: true; content: string }
     | { success: false; error: { code: string; message: string } }
   > {
+    if (request.signal?.aborted) {
+      return { success: false, error: { code: 'CANCELLED', message: 'Stopped.' } };
+    }
     const endpoint = `${this.baseUrl}/v1/chat/completions`;
     const controller = new AbortController();
+    const unlinkSignal = linkAbortSignal(request.signal, controller);
     const timeoutId = setTimeout(() => {
       controller.abort();
     }, this.timeoutMs);
@@ -1997,6 +2005,9 @@ export class DefaultLocalLlamaChatClient implements LocalLlamaChatClient {
       try {
         responseBody = await response.json();
       } catch (jsonError: unknown) {
+        if (request.signal?.aborted) {
+          return { success: false, error: { code: 'CANCELLED', message: 'Stopped.' } };
+        }
         if (controller.signal.aborted) {
           return {
             success: false,
@@ -2031,6 +2042,9 @@ export class DefaultLocalLlamaChatClient implements LocalLlamaChatClient {
         content
       };
     } catch (fetchError: unknown) {
+      if (request.signal?.aborted) {
+        return { success: false, error: { code: 'CANCELLED', message: 'Stopped.' } };
+      }
       if (controller.signal.aborted) {
         return {
           success: false,
@@ -2050,6 +2064,7 @@ export class DefaultLocalLlamaChatClient implements LocalLlamaChatClient {
       };
     } finally {
       clearTimeout(timeoutId);
+      unlinkSignal();
     }
   }
 }
@@ -2065,13 +2080,18 @@ export class DefaultLocalLlamaChatClient implements LocalLlamaChatClient {
 export class LocalAgentDriver implements PlannerDriver {
   readonly name: string = 'LocalAgentDriver';
   private readonly client: LocalLlamaChatClient;
+  private readonly signal?: AbortSignal;
 
-  constructor(clientOrOptions?: LocalLlamaChatClient | LocalLlamaAgentOptions) {
+  constructor(
+    clientOrOptions?: LocalLlamaChatClient | LocalLlamaAgentOptions,
+    options?: { signal?: AbortSignal },
+  ) {
     if (clientOrOptions && 'chat' in clientOrOptions) {
       this.client = clientOrOptions;
     } else {
       this.client = new DefaultLocalLlamaChatClient(clientOrOptions);
     }
+    this.signal = options?.signal;
   }
 
   /**
@@ -2090,7 +2110,8 @@ export class LocalAgentDriver implements PlannerDriver {
     // 2. Asynchronous local inference call
     const chatResult = await this.client.chat({
       systemPrompt: LOCAL_AGENT_SYSTEM_PROMPT,
-      userPrompt
+      userPrompt,
+      signal: this.signal
     });
 
     if (!chatResult.success) {
@@ -2513,6 +2534,8 @@ export function normalizeDecomposedTaskPlan(
 
 export interface TaskDecompositionOptions {
   readonly client?: LocalLlamaChatClient;
+  /** Task cancellation signal; aborts decomposition model calls. */
+  readonly signal?: AbortSignal;
   readonly timeoutMs?: number;
   readonly temperature?: number;
   readonly maxTokens?: number;
@@ -2551,7 +2574,8 @@ export async function decomposeTaskGoal(
       systemPrompt: TASK_DECOMPOSITION_SYSTEM_PROMPT,
       userPrompt,
       temperature: (optionsOrClient as TaskDecompositionOptions)?.temperature ?? 0.1,
-      maxTokens: (optionsOrClient as TaskDecompositionOptions)?.maxTokens ?? 1024
+      maxTokens: (optionsOrClient as TaskDecompositionOptions)?.maxTokens ?? 1024,
+      signal: (optionsOrClient as TaskDecompositionOptions)?.signal
     });
 
     if (!chatResult.success) {
@@ -2576,7 +2600,8 @@ export async function decomposeTaskGoal(
           systemPrompt: TASK_DECOMPOSITION_SYSTEM_PROMPT,
           userPrompt,
           temperature: 0,
-          maxTokens: (optionsOrClient as TaskDecompositionOptions)?.maxTokens ?? 1024
+          maxTokens: (optionsOrClient as TaskDecompositionOptions)?.maxTokens ?? 1024,
+          signal: (optionsOrClient as TaskDecompositionOptions)?.signal
         });
         if (retryResult.success && typeof retryResult.content === 'string') {
           parsedObj = parseAttempt(retryResult.content);
