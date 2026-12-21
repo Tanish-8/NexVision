@@ -50,6 +50,7 @@ import {
   CHAT_SYSTEM_PROMPT
 } from './chatContext.js';
 import { executeChatResearch } from './chatResearcher.js';
+import { TabNavigationTracker, createTabNavigationTracker } from './navigationTracker.js';
 
 
 export const router = new MessageRouter();
@@ -168,8 +169,25 @@ export function isMissingReceiverError(errorMsg?: string): boolean {
  *
  * The caller (perceivePage) catches these throws and maps them to origin 'dom'.
  */
-export function createDomProvider(tabId: number): DomPerceptionProvider {
+/**
+ * Active script injection tracking map to deduplicate concurrent injections per tab.
+ */
+const activeInjections = new Map<number, Promise<void>>();
+
+export function createDomProvider(tabId: number, tracker?: TabNavigationTracker): DomPerceptionProvider {
   async function getPageRepresentation(): Promise<PageRepresentation> {
+    if (tracker) {
+      if (tracker.isClosed) {
+        throw new Error(`Tab ${tabId} was closed`);
+      }
+      if (tracker.isRestricted) {
+        throw new Error(`Cannot inject content script into restricted URL: ${tracker.currentUrl ?? 'restricted'}`);
+      }
+      if (tracker.status === 'loading') {
+        await tracker.waitForReady();
+      }
+    }
+
     let response: ExtensionResponse<PageRepresentation>;
     try {
       response = await sendToTab<PageRepresentation>(
@@ -220,12 +238,22 @@ export function createDomProvider(tabId: number): DomPerceptionProvider {
       }
     }
 
-    // Programmatically inject content script
+    // Programmatically inject content script (deduplicated across concurrent callers)
     try {
-      await (chrome as any).scripting.executeScript({
-        target: { tabId },
-        files: ['content/content-script.js']
-      });
+      if (activeInjections.has(tabId)) {
+        await activeInjections.get(tabId);
+      } else {
+        const injectPromise = (chrome as any).scripting.executeScript({
+          target: { tabId },
+          files: ['content/content-script.js']
+        });
+        activeInjections.set(tabId, injectPromise);
+        try {
+          await injectPromise;
+        } finally {
+          activeInjections.delete(tabId);
+        }
+      }
     } catch (injectErr: unknown) {
       const msg = injectErr instanceof Error ? injectErr.message : String(injectErr);
       throw new Error(`Failed to inject content script: ${msg}`);
@@ -566,8 +594,9 @@ router.register<StartAgentRequest>(MessageType.START_AGENT_REQUEST, async (
 
     // Run agent asynchronously in background without awaiting in the response handler
     (async () => {
+      const tracker = createTabNavigationTracker(tabId, runId);
       try {
-        const domProvider: DomPerceptionProvider = createDomProvider(tabId);
+        const domProvider: DomPerceptionProvider = createDomProvider(tabId, tracker);
         const result = await runDemoAgentWithProvider(
           tabId,
           windowId,
@@ -579,7 +608,8 @@ router.register<StartAgentRequest>(MessageType.START_AGENT_REQUEST, async (
             }
             broadcastEvent(MessageType.AGENT_PROGRESS_EVENT, progress);
           },
-          runId
+          runId,
+          { navigationTracker: tracker }
         );
 
         if (currentAgentRun && currentAgentRun.runId === runId) {
@@ -609,6 +639,7 @@ router.register<StartAgentRequest>(MessageType.START_AGENT_REQUEST, async (
           timestamp: Date.now()
         });
       } finally {
+        tracker.dispose();
         stopAgentKeepalive();
       }
     })();
@@ -676,18 +707,26 @@ router.register<RunAgentStepRequest>(MessageType.RUN_AGENT_STEP_REQUEST, async (
       return { success: false, error: 'No active tab found for demo agent' };
     }
 
-    const domProvider: DomPerceptionProvider = createDomProvider(activeTab.id);
-    const goalDescription = (payload?.goalDescription ?? '').trim() ||
-      'Search for laptops under ₹50,000';
+    const tracker = createTabNavigationTracker(activeTab.id, `run-step-${Date.now()}`);
+    try {
+      const domProvider: DomPerceptionProvider = createDomProvider(activeTab.id, tracker);
+      const goalDescription = (payload?.goalDescription ?? '').trim() ||
+        'Search for laptops under ₹50,000';
 
-    const result = await runDemoAgentWithProvider(
-      activeTab.id,
-      activeTab.windowId,
-      goalDescription,
-      domProvider
-    );
+      const result = await runDemoAgentWithProvider(
+        activeTab.id,
+        activeTab.windowId,
+        goalDescription,
+        domProvider,
+        undefined,
+        undefined,
+        { navigationTracker: tracker }
+      );
 
-    return { success: true, data: result };
+      return { success: true, data: result };
+    } finally {
+      tracker.dispose();
+    }
   } catch (error) {
     return {
       success: false,
