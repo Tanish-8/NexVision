@@ -73,6 +73,9 @@ const HINGLISH_PHRASES: ReadonlyArray<readonly [RegExp, string]> = [
   [/\bsasta wala\b/g, 'cheapest one'],
   [/\bsabse sasta\b/g, 'cheapest'],
   [/\bkholo\b/g, 'open'],
+  [/\b(?:click|tap|press) karo\b/g, 'click'],
+  [/\bdabao\b/g, 'click'],
+  [/\bdaba do\b/g, 'click'],
   [/\bdikhao\b/g, 'show'],
   [/\bbatao\b/g, 'tell me'],
   [/\bsamjhao\b/g, 'explain'],
@@ -114,7 +117,7 @@ function levenshtein(a: string, b: string): number {
 }
 
 const ACTION_VERBS = [
-  'open', 'click', 'play', 'pause', 'fill', 'type', 'select', 'navigate',
+  'open', 'click', 'tap', 'press', 'play', 'pause', 'fill', 'type', 'select', 'navigate',
   'download', 'close', 'scroll', 'submit', 'login', 'logout', 'add', 'remove',
   'search', 'find', 'show', 'go', 'book', 'send', 'delete', 'pay', 'buy',
 ] as const;
@@ -318,8 +321,8 @@ export function routeInstruction(input: string, context: RouterContext = {}): Co
     return finish('act', 0.92, 'Resolved reference to a known result');
   }
 
-  const directAct = /^(open|click|play|pause|fill|type|select|go to|navigate|download|close|scroll|login|logout|add)\b/.test(normalized) ||
-    /\b(open|click|play|fill|select)\s+(the|this|that|my)\b/.test(normalized);
+  const directAct = /^(open|click|tap|press|play|pause|fill|type|select|go to|navigate|download|close|scroll|login|logout|add)\b/.test(normalized) ||
+    /\b(open|click|tap|press|play|fill|select)\s+(the|this|that|my)\b/.test(normalized);
   if (directAct) {
     return finish('act', 0.86, 'Direct browser action', {
       risk: /\b(add to cart|download|login)\b/.test(normalized) ? 'medium' : 'low',

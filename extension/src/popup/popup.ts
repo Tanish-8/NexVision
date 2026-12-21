@@ -11,6 +11,8 @@ import type {
   ExtensionMessage,
   StartAgentRequest,
   StartAgentResponseData,
+  CancelAgentRequest,
+  CancelAgentResponseData,
   AgentProgressEvent,
   AgentCompletedEvent,
   AgentFailedEvent,
@@ -50,7 +52,7 @@ export interface ChatMessage {
   taskData?: {
     runId: string;
     goal: string;
-    status: 'running' | 'completed' | 'failed';
+    status: 'running' | 'completed' | 'failed' | 'cancelled';
     phases: Record<string, { status: 'pending' | 'running' | 'completed' | 'failed' | 'skipped'; message: string }>;
     resultText?: string;
     startedAt?: number;
@@ -119,6 +121,7 @@ let currentMode: PopupMode = 'chat';
 /** Null = unified assistant (default). Set only via the advanced override. */
 let modeOverride: PopupMode | null = null;
 let activeRunId: string | null = null;
+let runCounter = 0;
 const sessionMessages: ChatMessage[] = [];
 const processedTerminalRuns = new Set<string>();
 let assistantState: ConversationState = createConversationState();
@@ -173,6 +176,19 @@ export async function restorePersistedChat(): Promise<void> {
 
 /** Clears visible chat, conversation memory, and local storage. */
 export async function clearChat(): Promise<void> {
+  if (activeRunId) {
+    const runId = activeRunId;
+    activeRunId = null;
+    processedTerminalRuns.add(runId);
+    try {
+      await sendToBackground<CancelAgentResponseData>(
+        MessageType.CANCEL_AGENT_REQUEST,
+        { runId } satisfies CancelAgentRequest,
+      );
+    } catch {
+      // Background gone: the run is gone with it.
+    }
+  }
   sessionMessages.length = 0;
   processedTerminalRuns.clear();
   assistantState = createConversationState();
@@ -195,9 +211,13 @@ export function formatTaskResultText(status: string, message: string, goal = '')
     .replace(/\belem-\d+\b/g, 'that element')
     .replace(/\s+/g, ' ')
     .trim();
+  if (status === 'CANCELLED') return 'Stopped.';
   if (status === 'NEEDS_CLARIFICATION') return clean;
   if (status === 'COMPLETED') {
-    if (/^opened\b/i.test(clean)) return clean;
+    if (/^done\b/i.test(clean)) return clean;
+    if (/^(opened|clicked|selected)\b/i.test(clean)) {
+      return `Done — ${clean.charAt(0).toLowerCase()}${clean.slice(1)}`;
+    }
     const detail = clean.replace(/^whole goal verified:\s*/i, '').replace(/\s+and verified$/i, '');
     return detail && !/^(goal|task) (completed|satisfied)/i.test(detail) ? `Done — ${detail}` : 'Done.';
   }
@@ -218,6 +238,7 @@ export function formatTaskResultText(status: string, message: string, goal = '')
 
 export function _resetStateForTesting(): void {
   activeRunId = null;
+  runCounter = 0;
   sessionMessages.length = 0;
   processedTerminalRuns.clear();
   assistantState = createConversationState();
@@ -363,17 +384,54 @@ function renderMessage(msg: ChatMessage): void {
   }
 
   els.messagesList.appendChild(wrapper);
+  if (msg.taskData) {
+    const card = wrapper.querySelector('.task-card') as HTMLElement | null;
+    if (card) syncStopButton(card, msg.taskData);
+  }
   scrollToBottom();
   persistChatSoon();
 }
 
+function taskBadgeText(status: NonNullable<ChatMessage['taskData']>['status']): string {
+  return status === 'completed' ? 'Completed'
+    : status === 'failed' ? 'Failed'
+    : status === 'cancelled' ? 'Stopped'
+    : 'Running';
+}
+
+/** Adds/removes the Stop button on a task card to match its status. */
+function syncStopButton(card: HTMLElement, taskData: NonNullable<ChatMessage['taskData']>): void {
+  let btn = card.querySelector('.task-stop-btn') as HTMLButtonElement | null;
+  if (taskData.status !== 'running') {
+    btn?.remove();
+    return;
+  }
+  if (!btn) {
+    btn = document.createElement('button');
+    btn.className = 'task-stop-btn';
+    btn.type = 'button';
+    btn.textContent = 'Stop';
+    btn.title = 'Stop this task';
+    const header = card.querySelector('.task-card-header');
+    if (header) header.appendChild(btn);
+    else card.appendChild(btn);
+  }
+  btn.setAttribute('data-stop-run-id', taskData.runId);
+  if (!btn.dataset.stopBound) {
+    btn.dataset.stopBound = 'true';
+    btn.addEventListener('click', () => {
+      const runId = btn?.getAttribute('data-stop-run-id') ?? undefined;
+      void stopActiveTask(runId);
+    });
+  }
+}
+
 function renderTaskCardHtml(taskData: NonNullable<ChatMessage['taskData']>, timeStr: string): string {
-  const badgeClass =
-    taskData.status === 'completed' ? 'completed' :
-    taskData.status === 'failed' ? 'failed' : 'running';
-  const badgeText =
-    taskData.status === 'completed' ? 'Completed' :
-    taskData.status === 'failed' ? 'Failed' : 'Running';
+  const badgeClass = taskData.status;
+  const badgeText = taskBadgeText(taskData.status);
+  const stopButtonHtml = taskData.status === 'running'
+    ? `<button type="button" class="task-stop-btn" data-stop-run-id="${escapeHtml(taskData.runId)}" title="Stop this task">Stop</button>`
+    : '';
 
   const phases = ['perception', 'privacy', 'grounding', 'planning', 'execution', 'verification'] as const;
   const stepLabels: Record<string, string> = {
@@ -415,6 +473,7 @@ function renderTaskCardHtml(taskData: NonNullable<ChatMessage['taskData']>, time
           <span>🌐</span> Task: "${escapeHtml(taskData.goal)}"
         </div>
         <span class="task-badge ${badgeClass}" id="card-badge-${taskData.runId}">${badgeText}</span>
+        ${stopButtonHtml}
       </div>
       <div class="task-pipeline">
         ${stepsHtml}
@@ -426,30 +485,20 @@ function renderTaskCardHtml(taskData: NonNullable<ChatMessage['taskData']>, time
 }
 
 function updateTaskCardInDom(taskData: NonNullable<ChatMessage['taskData']>): void {
-  // Resilient element lookup: by ID, data attribute, or latest task card
+  // Strict lookup by runId only: a stale event must never repaint a
+  // different (newer) task's card.
   let card = document.getElementById(`task-card-${taskData.runId}`);
   if (!card) {
     card = document.querySelector(`.task-card[data-run-id="${taskData.runId}"]`);
   }
-  if (!card) {
-    const allCards = document.querySelectorAll('.task-card');
-    if (allCards.length > 0) {
-      card = allCards[allCards.length - 1] as HTMLElement;
-    }
-  }
   if (!card) return;
-
-  // Keep IDs and data attributes synchronized
-  card.id = `task-card-${taskData.runId}`;
-  card.setAttribute('data-run-id', taskData.runId);
 
   const badge = card.querySelector('.task-badge') as HTMLElement | null;
   if (badge) {
     badge.className = `task-badge ${taskData.status}`;
-    badge.textContent =
-      taskData.status === 'completed' ? 'Completed' :
-      taskData.status === 'failed' ? 'Failed' : 'Running';
+    badge.textContent = taskBadgeText(taskData.status);
   }
+  syncStopButton(card, taskData);
 
   const phases = ['perception', 'privacy', 'grounding', 'planning', 'execution', 'verification'] as const;
   for (const phase of phases) {
@@ -506,6 +555,8 @@ function formatAssistantText(text: string): string {
 export async function submitChatMessage(text: string, displayText?: string): Promise<void> {
   const userText = text.trim();
   if (!userText) return;
+  // A new instruction interrupts a running task before starting.
+  await interruptActiveTask();
 
   const els = getDomElements();
 
@@ -657,12 +708,84 @@ function routeContextTerms(): string[] {
   return [...terms];
 }
 
+/**
+ * Input stays enabled while a task runs: sending a new instruction
+ * interrupts the current task instead of being blocked by it.
+ */
+function setTaskControlsRunning(running: boolean): void {
+  const els = getDomElements();
+  if (els.sendBtn) els.sendBtn.disabled = false;
+  if (els.chatInput) els.chatInput.disabled = false;
+  if (els.runAgentBtn) {
+    els.runAgentBtn.disabled = false;
+    els.runAgentBtn.textContent = running ? '⏳ Running…' : '▶ Run Agent';
+  }
+}
+
+/** Marks a task card stopped locally (plain "Stopped." outcome). */
+function markTaskStopped(runId: string, resultText = 'Stopped.'): void {
+  const msg = sessionMessages.find(m => m.taskData?.runId === runId);
+  if (msg?.taskData && msg.taskData.status === 'running') {
+    msg.taskData.status = 'cancelled';
+    msg.taskData.resultText = resultText;
+    for (const phase of Object.keys(msg.taskData.phases)) {
+      const data = msg.taskData.phases[phase];
+      if (data?.status === 'running') {
+        msg.taskData.phases[phase] = { status: 'skipped', message: 'Stopped' };
+      }
+    }
+    updateTaskCardInDom(msg.taskData);
+  }
+  if (activeRunId === runId) activeRunId = null;
+  processedTerminalRuns.add(runId);
+  setTaskControlsRunning(false);
+  setAgentStatus(resultText, 'info');
+  persistChatSoon();
+}
+
+/**
+ * Stop button / "stop" instruction: cancel the active run in the
+ * background and settle its card as Stopped immediately. The background
+ * aborts perception/planning/execution/navigation via the run's signal;
+ * its late terminal event is ignored for this card (already settled).
+ */
+export async function stopActiveTask(
+  runId?: string,
+  resultText = 'Stopped.',
+): Promise<boolean> {
+  const targetRunId = runId ?? activeRunId ?? undefined;
+  if (!targetRunId) return false;
+  const wasActive = activeRunId === targetRunId;
+  markTaskStopped(targetRunId, resultText);
+  try {
+    await sendToBackground<CancelAgentResponseData>(
+      MessageType.CANCEL_AGENT_REQUEST,
+      { runId: targetRunId } satisfies CancelAgentRequest,
+    );
+  } catch {
+    // Background unreachable (service worker restarted): the run is gone,
+    // and the card already reads Stopped instead of eternal Running.
+  }
+  return wasActive;
+}
+
+/**
+ * New-instruction interruption: cancel the running task first, then let
+ * the caller start the new instruction. Single active task invariant.
+ */
+async function interruptActiveTask(): Promise<void> {
+  if (!activeRunId) return;
+  await stopActiveTask(activeRunId, 'Stopped previous task.');
+}
+
 export async function submitTask(
   goalDescription: string,
   displayText?: string,
   routeHint?: string,
 ): Promise<void> {
   const goal = goalDescription.trim() || 'Search for laptops under ₹50,000';
+  // New instruction while a task is running: stop it first, then start.
+  await interruptActiveTask();
   const els = getDomElements();
 
   if (els.taskInput) els.taskInput.value = goal;
@@ -679,7 +802,7 @@ export async function submitTask(
 
   if (els.chatInput) els.chatInput.value = '';
 
-  const runId = `agent-run-${Date.now()}`;
+  const runId = `agent-run-${Date.now()}-${++runCounter}`;
   activeRunId = runId;
 
   const taskMsg: ChatMessage = {
@@ -706,11 +829,7 @@ export async function submitTask(
   sessionMessages.push(taskMsg);
   renderMessage(taskMsg);
 
-  if (els.sendBtn) els.sendBtn.disabled = true;
-  if (els.runAgentBtn) {
-    els.runAgentBtn.disabled = true;
-    els.runAgentBtn.textContent = '⏳ Running…';
-  }
+  setTaskControlsRunning(true);
   if (els.stepLogEl) els.stepLogEl.classList.add('visible');
   resetStepLog();
   setAgentStatus('Starting agent…', 'info');
@@ -744,47 +863,50 @@ export async function submitTask(
       );
 
     if (!response.success || !response.data) {
+      // Already stopped locally (Stop pressed before the ack): keep Stopped.
+      if (taskMsg.taskData && taskMsg.taskData.status !== 'running') return;
       const err = response.error ?? 'Failed to start agent';
       if (taskMsg.taskData) {
         taskMsg.taskData.status = 'failed';
         taskMsg.taskData.resultText = `Failed to start: ${err}`;
         updateTaskCardInDom(taskMsg.taskData);
       }
-      setAgentStatus(`Error: ${err}`, 'error');
-      setRowStatus('perception', 'err', err);
-      if (els.sendBtn) els.sendBtn.disabled = false;
-      if (els.runAgentBtn) {
-        els.runAgentBtn.disabled = false;
-        els.runAgentBtn.textContent = '▶ Run Agent';
+      if (activeRunId === runId) {
+        activeRunId = null;
+        setAgentStatus(`Error: ${err}`, 'error');
+        setRowStatus('perception', 'err', err);
+        setTaskControlsRunning(false);
       }
       return;
     }
 
-    if (response.data.runId && response.data.runId !== runId) {
+    if (response.data.runId && response.data.runId !== runId &&
+        taskMsg.taskData?.status === 'running') {
       const oldRunId = runId;
-      activeRunId = response.data.runId;
-      if (taskMsg.taskData) {
-        taskMsg.taskData.runId = activeRunId;
-      }
+      if (activeRunId === runId) activeRunId = response.data.runId;
+      taskMsg.taskData.runId = response.data.runId;
       const card = document.getElementById(`task-card-${oldRunId}`);
       if (card) {
-        card.id = `task-card-${activeRunId}`;
-        card.setAttribute('data-run-id', activeRunId);
+        card.id = `task-card-${response.data.runId}`;
+        card.setAttribute('data-run-id', response.data.runId);
+        syncStopButton(card, taskMsg.taskData);
       }
     }
-    setAgentStatus('Agent running — please wait…', 'info');
+    if (activeRunId === taskMsg.taskData?.runId) {
+      setAgentStatus('Agent running — please wait…', 'info');
+    }
   } catch (err) {
+    if (taskMsg.taskData && taskMsg.taskData.status !== 'running') return;
     const errorMsg = err instanceof Error ? err.message : 'Unknown error';
     if (taskMsg.taskData) {
       taskMsg.taskData.status = 'failed';
       taskMsg.taskData.resultText = `Error: ${errorMsg}`;
       updateTaskCardInDom(taskMsg.taskData);
     }
-    setAgentStatus(`Error: ${errorMsg}`, 'error');
-    if (els.sendBtn) els.sendBtn.disabled = false;
-    if (els.runAgentBtn) {
-      els.runAgentBtn.disabled = false;
-      els.runAgentBtn.textContent = '▶ Run Agent';
+    if (activeRunId === runId) {
+      activeRunId = null;
+      setAgentStatus(`Error: ${errorMsg}`, 'error');
+      setTaskControlsRunning(false);
     }
   }
 }
@@ -868,6 +990,17 @@ function dispatchCompiled(compiled: CompiledGoal, displayText: string): void {
 export function handleUnifiedInstruction(rawText: string): void {
   const text = rawText.trim();
   if (!text) return;
+
+  // Standalone stop command: cancel the running task, start nothing new.
+  if (/^(stop|cancel|roko|ruk jao|band karo|stop karo)[.!]?$/i.test(text)) {
+    renderUserNote(text);
+    if (activeRunId) {
+      void stopActiveTask(activeRunId);
+    } else {
+      renderAssistantNote('Nothing is running.');
+    }
+    return;
+  }
 
   // Answering a cross-page route clarification? Resume the preserved
   // goal with the answer as a route hint.
@@ -1191,16 +1324,12 @@ function renderSteps(steps: readonly DemoStep[]): void {
 }
 
 export function handleProgress(event: AgentProgressEvent): void {
-  const targetRunId = event.runId || activeRunId;
-  if (activeRunId && event.runId && activeRunId !== event.runId) {
-    const matchingMsg = sessionMessages.find(m => m.taskData && m.taskData.runId === activeRunId);
-    if (matchingMsg && matchingMsg.taskData) {
-      matchingMsg.taskData.runId = event.runId;
-      activeRunId = event.runId;
-    }
-  } else if (!activeRunId && event.runId) {
-    activeRunId = event.runId;
-  }
+  // Stale-event guard: progress only ever applies to the active run's own
+  // card. A superseded run's late progress is ignored, never adopted.
+  const progressMsg = sessionMessages.find(m => m.taskData?.runId === event.runId);
+  if (!progressMsg?.taskData || progressMsg.taskData.status !== 'running') return;
+  if (activeRunId && activeRunId !== event.runId) return;
+  if (!activeRunId) activeRunId = event.runId;
 
   // Update legacy step-log if elements exist
   switch (event.phase) {
@@ -1248,15 +1377,8 @@ export function handleProgress(event: AgentProgressEvent): void {
       break;
   }
 
-  const activeMsg = sessionMessages.find(
-    m => m.taskData && (m.taskData.runId === (event.runId || activeRunId) || (activeRunId && m.taskData.runId === activeRunId))
-  );
-  if (!activeMsg || !activeMsg.taskData) return;
-
-  if (activeMsg.taskData.runId !== event.runId && event.runId) {
-    activeMsg.taskData.runId = event.runId;
-    activeRunId = event.runId;
-  }
+  const activeMsg = progressMsg;
+  if (!activeMsg.taskData) return;
 
   // If a subsequent step (>0) starts perception, reset downstream steps for that step
   if (event.stepIndex > 0 && event.phase === 'perception' && event.status === 'running') {
@@ -1287,24 +1409,24 @@ export function handleCompleted(event: AgentCompletedEvent): void {
   if (processedTerminalRuns.has(event.runId)) return;
   processedTerminalRuns.add(event.runId);
 
-  const els = getDomElements();
-  if (activeRunId === event.runId) {
-    activeRunId = null;
-  }
+  // Strict runId matching: a stale terminal event settles only its own
+  // card and never touches the newer active task or its controls.
+  const activeMsg = sessionMessages.find(m => m.taskData?.runId === event.runId);
+  const wasActive = activeRunId === event.runId;
+  if (wasActive) activeRunId = null;
+  if (!activeMsg?.taskData && !wasActive) return;
 
-  if (event.result.steps && event.result.steps.length > 0) {
+  if (wasActive && event.result.steps && event.result.steps.length > 0) {
     renderSteps(event.result.steps);
   }
 
   const isCompleted = event.result.status === 'COMPLETED';
+  const isCancelled = event.result.status === 'CANCELLED';
   if (event.result.visitedPages?.length) {
     assistantState = mergeVisitedPages(assistantState, event.result.visitedPages);
   }
-  if (event.result.status === 'NEEDS_CLARIFICATION') {
-    const goalMsg = sessionMessages.find(
-      (m) => m.taskData && m.taskData.runId === event.runId,
-    );
-    pendingCrossPageGoal = goalMsg?.taskData?.goal ?? null;
+  if (event.result.status === 'NEEDS_CLARIFICATION' && wasActive) {
+    pendingCrossPageGoal = activeMsg?.taskData?.goal ?? null;
     if (pendingCrossPageGoal) {
       // Persist the pending goal so the answer resumes it after reopen.
       assistantState = recordTurn(assistantState, {
@@ -1328,41 +1450,36 @@ export function handleCompleted(event: AgentCompletedEvent): void {
     }
   }
 
-  const activeMsg = sessionMessages.find(
-    m => m.taskData && (m.taskData.runId === event.runId || (activeRunId && m.taskData.runId === activeRunId))
-  );
-
   const actionCount = event.result.steps
     ? event.result.steps.filter(s => s.execution?.success).length
     : (event.result.totalSteps ?? 0);
 
   const startedAt = activeMsg?.taskData?.startedAt;
   const durationMs = startedAt ? (event.timestamp - startedAt) : undefined;
-  const durationStr = durationMs !== undefined ? `${(durationMs / 1000).toFixed(1)}s` : '';
-  const actionStr = `${actionCount} action${actionCount === 1 ? '' : 's'}`;
-  const metaParts = [durationStr, actionStr].filter(Boolean).join(' · ');
-  const metaText = metaParts ? ` (${metaParts})` : '';
-
-  void metaText;
   const statusText = formatTaskResultText(
     event.result.status,
     event.result.message,
     activeMsg?.taskData?.goal ?? '',
   );
 
-  setAgentStatus(
-    statusText,
-    isCompleted ? 'success' : (event.result.status === 'MAX_STEPS_REACHED' ? 'info' : 'error')
-  );
+  if (wasActive) {
+    setAgentStatus(
+      statusText,
+      isCompleted ? 'success'
+        : (isCancelled || event.result.status === 'MAX_STEPS_REACHED') ? 'info'
+        : 'error'
+    );
+  }
 
-  if (activeMsg && activeMsg.taskData) {
-    activeMsg.taskData.status = isCompleted ? 'completed' : 'failed';
+  if (activeMsg?.taskData && activeMsg.taskData.status === 'running') {
+    activeMsg.taskData.status = isCompleted ? 'completed'
+      : isCancelled ? 'cancelled' : 'failed';
     activeMsg.taskData.resultText = statusText;
     activeMsg.taskData.actionCount = actionCount;
     activeMsg.taskData.durationMs = durationMs;
 
+    const phases = ['perception', 'privacy', 'grounding', 'planning', 'execution', 'verification'] as const;
     if (isCompleted) {
-      const phases = ['perception', 'privacy', 'grounding', 'planning', 'execution', 'verification'] as const;
       for (const p of phases) {
         const current = activeMsg.taskData.phases[p];
         if (!current || (current.status !== 'failed' && current.status !== 'skipped')) {
@@ -1370,6 +1487,12 @@ export function handleCompleted(event: AgentCompletedEvent): void {
             status: 'completed',
             message: current?.message || 'Completed ✓'
           };
+        }
+      }
+    } else if (isCancelled) {
+      for (const p of phases) {
+        if (activeMsg.taskData.phases[p]?.status === 'running') {
+          activeMsg.taskData.phases[p] = { status: 'skipped', message: 'Stopped' };
         }
       }
     }
@@ -1380,34 +1503,26 @@ export function handleCompleted(event: AgentCompletedEvent): void {
   // Single outcome message lives in the task card (no duplicate bubble).
   persistChatSoon();
 
-  if (els.sendBtn) els.sendBtn.disabled = false;
-  if (els.runAgentBtn) {
-    els.runAgentBtn.disabled = false;
-    els.runAgentBtn.textContent = '▶ Run Agent';
-  }
+  if (wasActive) setTaskControlsRunning(false);
 }
 
 export function handleFailed(event: AgentFailedEvent): void {
   if (processedTerminalRuns.has(event.runId)) return;
   processedTerminalRuns.add(event.runId);
 
-  const els = getDomElements();
-  if (activeRunId === event.runId) {
-    activeRunId = null;
-  }
+  const activeMsg = sessionMessages.find(m => m.taskData?.runId === event.runId);
+  const wasActive = activeRunId === event.runId;
+  if (wasActive) activeRunId = null;
+  if (!activeMsg?.taskData && !wasActive) return;
 
-  if (event.steps && event.steps.length > 0) {
+  if (wasActive && event.steps && event.steps.length > 0) {
     renderSteps(event.steps);
   }
 
   const errorText = formatTaskResultText('FAILED', event.error);
-  setAgentStatus(errorText, 'error');
+  if (wasActive) setAgentStatus(errorText, 'error');
 
-  const activeMsg = sessionMessages.find(
-    m => m.taskData && (m.taskData.runId === event.runId || (activeRunId && m.taskData.runId === activeRunId))
-  );
-
-  if (activeMsg && activeMsg.taskData) {
+  if (activeMsg?.taskData && activeMsg.taskData.status === 'running') {
     activeMsg.taskData.status = 'failed';
     activeMsg.taskData.resultText = errorText;
 
@@ -1426,11 +1541,7 @@ export function handleFailed(event: AgentFailedEvent): void {
 
   persistChatSoon();
 
-  if (els.sendBtn) els.sendBtn.disabled = false;
-  if (els.runAgentBtn) {
-    els.runAgentBtn.disabled = false;
-    els.runAgentBtn.textContent = '▶ Run Agent';
-  }
+  if (wasActive) setTaskControlsRunning(false);
 }
 
 // ---------------------------------------------------------------------------
@@ -1501,27 +1612,120 @@ async function inspectPage(): Promise<void> {
   }
 }
 
-async function syncAgentStatus(): Promise<void> {
+/**
+ * Reconciles persisted task cards with the background run on popup open:
+ * - Background run still active: restore its card as Running with a Stop
+ *   button (creating the card if this popup never saw it).
+ * - Background run finished: settle its card from the terminal result.
+ * - No background run (service worker restarted): a card left "Running"
+ *   is marked Stopped — never eternal Running.
+ */
+export async function syncAgentStatus(): Promise<void> {
+  // Only cards that existed when sync started are reconciled; a task the
+  // user starts while the status query is in flight is never touched.
+  const preExistingRunningIds = new Set(
+    sessionMessages
+      .filter(m => m.taskData?.status === 'running')
+      .map(m => m.taskData?.runId),
+  );
+  const runningCards = () =>
+    sessionMessages.filter(m =>
+      m.taskData?.status === 'running' && preExistingRunningIds.has(m.taskData.runId));
   try {
     const response = await sendToBackground<GetAgentStatusResponseData>(
       MessageType.GET_AGENT_STATUS_REQUEST,
       {}
     );
-    if (response.success && response.data?.active) {
-      const els = getDomElements();
-      activeRunId = response.data.runId ?? null;
-      if (els.runAgentBtn) {
-        els.runAgentBtn.disabled = true;
-        els.runAgentBtn.textContent = '⏳ Running…';
+    const data = response.success ? response.data : undefined;
+    const els = getDomElements();
+
+    if (data?.active && data.runId) {
+      if (activeRunId && activeRunId !== data.runId &&
+          !preExistingRunningIds.has(activeRunId)) {
+        return;
       }
+      activeRunId = data.runId;
+      // Any other card still marked running was superseded: settle it.
+      for (const msg of runningCards()) {
+        if (msg.taskData && msg.taskData.runId !== data.runId) {
+          markTaskStopped(msg.taskData.runId);
+        }
+      }
+      activeRunId = data.runId;
+      let msg = sessionMessages.find(m => m.taskData?.runId === data.runId);
+      if (!msg) {
+        msg = {
+          id: `task-${data.runId}`,
+          sender: 'assistant',
+          mode: 'task',
+          text: '',
+          timestamp: data.startedAt ?? Date.now(),
+          taskData: {
+            runId: data.runId,
+            goal: data.goal ?? 'Browser task',
+            status: 'running',
+            startedAt: data.startedAt,
+            phases: {
+              perception: { status: 'running', message: 'Analyzing webpage structure…' },
+              privacy: { status: 'pending', message: 'Checking sensitive information…' },
+              grounding: { status: 'pending', message: 'Identifying the target element…' },
+              planning: { status: 'pending', message: 'Preparing browser actions…' },
+              execution: { status: 'pending', message: 'Executing validated action…' },
+              verification: { status: 'pending', message: 'Verifying the final result…' }
+            }
+          }
+        };
+        sessionMessages.push(msg);
+        renderMessage(msg);
+      } else if (msg.taskData) {
+        msg.taskData.status = 'running';
+        updateTaskCardInDom(msg.taskData);
+      }
+      setTaskControlsRunning(true);
       if (els.stepLogEl) els.stepLogEl.classList.add('visible');
       setAgentStatus('Agent running — please wait…', 'info');
-      if (response.data.steps && response.data.steps.length > 0) {
-        renderSteps(response.data.steps);
+      if (data.steps && data.steps.length > 0) {
+        renderSteps(data.steps);
+      }
+      return;
+    }
+
+    // Malformed/legacy status response: never guess-settle a live card.
+    if (!data || typeof data.active !== 'boolean') return;
+
+    // No active background run: settle anything left Running from before.
+    if (!activeRunId || preExistingRunningIds.has(activeRunId)) {
+      activeRunId = null;
+    }
+    for (const msg of runningCards()) {
+      if (!msg.taskData) continue;
+      if (data?.runId === msg.taskData.runId && data.result) {
+        handleCompleted({
+          runId: data.runId,
+          result: data.result,
+          timestamp: Date.now(),
+        });
+      } else if (data?.runId === msg.taskData.runId && data.lastError) {
+        handleFailed({
+          runId: data.runId,
+          error: data.lastError,
+          steps: data.steps,
+          timestamp: Date.now(),
+        });
+      } else {
+        markTaskStopped(msg.taskData.runId);
       }
     }
+    setTaskControlsRunning(false);
   } catch {
-    // Background service might not be ready yet
+    // Background unreachable: the run is gone with the service worker.
+    if (!activeRunId || preExistingRunningIds.has(activeRunId)) {
+      activeRunId = null;
+    }
+    for (const msg of runningCards()) {
+      if (msg.taskData) markTaskStopped(msg.taskData.runId);
+    }
+    setTaskControlsRunning(false);
   }
 }
 
@@ -1572,9 +1776,12 @@ export function init(): void {
     });
   }
 
-  void restorePersistedChat();
+  // Restore first, then reconcile task cards against the background run.
+  void (async () => {
+    await restorePersistedChat();
+    await syncAgentStatus();
+  })();
   checkLocalAiHealth();
-  syncAgentStatus();
 }
 
 if (document.readyState === 'loading') {

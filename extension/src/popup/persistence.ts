@@ -48,7 +48,11 @@ export function sanitizeMessageForStorage(msg: ChatMessage): ChatMessage {
           taskData: {
             runId: String(msg.taskData.runId ?? ''),
             goal: capText(msg.taskData.goal),
-            status: msg.taskData.status === 'running' ? 'failed' as const : msg.taskData.status,
+            // Preserve the real status (incl. running/cancelled): on reopen
+            // the popup reconciles a running card against the background
+            // run instead of guessing failed/eternal-Running.
+            status: (['running', 'completed', 'failed', 'cancelled'] as const)
+              .includes(msg.taskData.status) ? msg.taskData.status : 'failed' as const,
             phases: msg.taskData.phases ?? {},
             ...(msg.taskData.resultText ? { resultText: capText(msg.taskData.resultText) } : {}),
             ...(msg.taskData.startedAt ? { startedAt: msg.taskData.startedAt } : {}),

@@ -21,6 +21,7 @@
  */
 
 import type { ElementProvenance, PageRepresentation, ScreenshotCaptureResult } from '../shared/types.js';
+import { isTaskCancelledError, raceWithAbort, throwIfCancelled } from './taskControl.js';
 import {
   detectPrivacyFindings,
   isLikelyPersonName,
@@ -128,6 +129,8 @@ export interface VisualPerceptionAdapter {
     dimensions: { width: number; height: number };
     data?: ArrayBuffer | Uint8Array | string;
     format?: string;
+    /** Task cancellation signal; aborts the in-flight vision fetch. */
+    signal?: AbortSignal;
   }): Promise<
     | { success: true; observations: VisualObservation[] }
     | { success: false; error: { code: string; message: string } }
@@ -207,6 +210,12 @@ export interface UnifiedPerceptionOptions {
    * Defaults to 'png'.
    */
   screenshotFormat?: 'png' | 'jpeg';
+  /**
+   * Task cancellation signal. When aborted, perceivePage rejects with
+   * TaskCancelledError instead of returning a failure result, so a stopped
+   * task ends promptly at whatever stage perception had reached.
+   */
+  signal?: AbortSignal;
 }
 
 // ---------------------------------------------------------------------------
@@ -321,10 +330,12 @@ export async function perceivePage(
 ): Promise<UnifiedPerceptionResult> {
 
   // 1. DOM perception — async IPC in production (Phase 2D); async rejection caught here.
+  throwIfCancelled(options?.signal);
   let domRepresentation: PageRepresentation;
   try {
-    domRepresentation = await domProvider();
+    domRepresentation = await raceWithAbort(domProvider(), options?.signal);
   } catch (error) {
+    if (isTaskCancelledError(error)) throw error;
     return {
       success: false,
       error: {
@@ -371,10 +382,12 @@ export async function perceivePage(
   }
 
   // 4. Screenshot capture — async, provider may throw. ONLY called when privacy gate has approved.
+  throwIfCancelled(options?.signal);
   let screenshotRef: ScreenshotReference;
   try {
-    screenshotRef = await screenshotProvider();
+    screenshotRef = await raceWithAbort(screenshotProvider(), options?.signal);
   } catch (error) {
+    if (isTaskCancelledError(error)) throw error;
     return {
       success: false,
       error: {
@@ -392,14 +405,17 @@ export async function perceivePage(
       height: domRepresentation.viewport.height
     },
     data: screenshotRef.dataUrl,
-    format: screenshotRef.format === 'jpeg' ? 'image/jpeg' : 'image/png'
+    format: screenshotRef.format === 'jpeg' ? 'image/jpeg' : 'image/png',
+    signal: options?.signal
   };
 
   // 6. Visual perception — async, discriminated result.
+  throwIfCancelled(options?.signal);
   let visionResult: Awaited<ReturnType<VisualPerceptionAdapter['perceive']>>;
   try {
-    visionResult = await visionAdapter.perceive(visionInput);
+    visionResult = await raceWithAbort(visionAdapter.perceive(visionInput), options?.signal);
   } catch (error) {
+    if (isTaskCancelledError(error)) throw error;
     return {
       success: false,
       error: {

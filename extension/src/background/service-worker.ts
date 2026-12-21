@@ -17,6 +17,8 @@ import type {
   RunAgentStepRequest,
   StartAgentRequest,
   StartAgentResponseData,
+  CancelAgentRequest,
+  CancelAgentResponseData,
   AgentProgressEvent,
   AgentCompletedEvent,
   AgentFailedEvent,
@@ -535,15 +537,34 @@ function broadcastEvent<T>(type: string, payload: T): void {
 
 interface AgentRunState {
   runId: string;
+  /** Monotonic generation: stale async completions can never overwrite a newer run. */
+  generation: number;
+  tabId: number;
+  goal: string;
   active: boolean;
   status: string;
   steps: DemoStep[];
   result?: DemoRunResult;
   lastError?: string;
   startedAt: number;
+  controller: AbortController;
+  /** Settlement promise for interruption/cancel waits. */
+  promise?: Promise<DemoRunResult | undefined>;
 }
 
 let currentAgentRun: AgentRunState | null = null;
+let agentGeneration = 0;
+
+/**
+ * How long a new instruction waits for the interrupted run to settle before
+ * starting anyway. Cancellation is checked at every stage, so a healthy run
+ * settles in milliseconds; the cap only guards a wedged await. The aborted
+ * run can take no further actions either way (signal checks precede them),
+ * and generation guards keep its late events from touching the new run.
+ */
+export const INTERRUPT_SETTLE_TIMEOUT_MS = 3000;
+/** Cap for the cancel handler's settlement wait (status accuracy). */
+export const CANCEL_SETTLE_TIMEOUT_MS = 3000;
 
 /**
  * Heartbeat interval in milliseconds to keep the MV3 Service Worker alive
@@ -606,14 +627,188 @@ export function stopAgentKeepalive(): void {
  */
 export function _resetAgentRunStateForTesting(): void {
   stopAgentKeepalive();
+  if (currentAgentRun?.active) currentAgentRun.controller.abort();
   currentAgentRun = null;
+  agentGeneration++;
+}
+
+/** Aborts a run's cancellation signal. Returns true if it was active. */
+function cancelRun(run: AgentRunState): boolean {
+  if (!run.active) return false;
+  if (!run.controller.signal.aborted) run.controller.abort();
+  return true;
+}
+
+/** Waits for a run to settle, bounded so a wedged await cannot block forever. */
+async function awaitRunSettled(run: AgentRunState, timeoutMs: number): Promise<void> {
+  if (!run.promise) return;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await Promise.race([
+      run.promise.catch(() => undefined),
+      new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, timeoutMs);
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+type StartRunOutcome =
+  | { ok: true; run: AgentRunState; interruptedRunId?: string }
+  | { ok: false; error: string };
+
+/**
+ * Single-active-task lifecycle shared by START_AGENT_REQUEST and
+ * RUN_AGENT_STEP_REQUEST. Starting a run while another is active cancels
+ * the previous run first (new-instruction interruption) and waits for it
+ * to settle, so two runs never race on the same tab. A duplicate start
+ * with the same runId returns the existing run instead of racing itself.
+ */
+async function startAgentRun(
+  payload: StartAgentRequest,
+): Promise<StartRunOutcome> {
+  let tabId = payload?.tabId;
+  let windowId = payload?.windowId;
+
+  if (tabId === undefined) {
+    const activeTab = await getActiveTab();
+    tabId = activeTab?.id;
+    windowId = activeTab?.windowId;
+  }
+
+  if (typeof tabId !== 'number' || isNaN(tabId)) {
+    return { ok: false, error: 'No active tab found for demo agent' };
+  }
+
+  const runId = (payload?.runId && typeof payload.runId === 'string' && payload.runId.trim())
+    ? payload.runId.trim()
+    : `agent-run-${Date.now()}`;
+  const goalDescription = (payload?.goalDescription ?? '').trim() ||
+    'Search for laptops under ₹50,000';
+
+  const previous = currentAgentRun;
+  if (previous?.active && previous.runId === runId) {
+    return { ok: true, run: previous };
+  }
+
+  let interruptedRunId: string | undefined;
+  if (previous?.active) {
+    interruptedRunId = previous.runId;
+    cancelRun(previous);
+    await awaitRunSettled(previous, INTERRUPT_SETTLE_TIMEOUT_MS);
+  }
+
+  const run: AgentRunState = {
+    runId,
+    generation: ++agentGeneration,
+    tabId,
+    goal: goalDescription,
+    active: true,
+    status: 'STARTING',
+    steps: [],
+    startedAt: Date.now(),
+    controller: new AbortController(),
+  };
+  currentAgentRun = run;
+  startAgentKeepalive();
+
+  const isCurrent = () =>
+    currentAgentRun === run && currentAgentRun.generation === run.generation;
+
+  run.promise = (async (): Promise<DemoRunResult | undefined> => {
+    const tracker = createTabNavigationTracker(tabId, runId);
+    try {
+      const domProvider: DomPerceptionProvider = createDomProvider(tabId, tracker);
+      const result = await runDemoAgentWithProvider(
+        tabId,
+        windowId,
+        goalDescription,
+        domProvider,
+        (progress: AgentProgressEvent) => {
+          // Progress from a superseded run never touches current state/UI.
+          if (!isCurrent()) return;
+          run.status = `${progress.phase}:${progress.status}`;
+          broadcastEvent(MessageType.AGENT_PROGRESS_EVENT, progress);
+        },
+        runId,
+        {
+          ...crossPageOptions(tabId, payload),
+          navigationTracker: tracker,
+          signal: run.controller.signal,
+        }
+      );
+
+      if (isCurrent()) {
+        run.active = false;
+        run.status = result.status;
+        run.steps = [...result.steps];
+        run.result = result;
+      }
+      // Terminal events are broadcast even for a superseded run so its
+      // task card can settle accurately; the popup guards its controls
+      // by runId, so this cannot overwrite the newer task.
+      broadcastEvent<AgentCompletedEvent>(MessageType.AGENT_COMPLETED_EVENT, {
+        runId,
+        result,
+        timestamp: Date.now()
+      });
+      if (result.visitedPages?.length) {
+        await persistVisitedPages(result.visitedPages);
+      }
+      return result;
+    } catch (err) {
+      if (run.controller.signal.aborted) {
+        // Cancellation surfaced as a throw instead of a CANCELLED result:
+        // report it plainly as stopped, never as a failure.
+        const result: DemoRunResult = {
+          status: 'CANCELLED',
+          steps: run.steps,
+          totalSteps: run.steps.length,
+          message: 'Stopped.',
+        };
+        if (isCurrent()) {
+          run.active = false;
+          run.status = result.status;
+          run.result = result;
+        }
+        broadcastEvent<AgentCompletedEvent>(MessageType.AGENT_COMPLETED_EVENT, {
+          runId,
+          result,
+          timestamp: Date.now()
+        });
+        return result;
+      }
+      const errorMsg = err instanceof Error ? err.message : 'Agent run failed unexpectedly';
+      if (isCurrent()) {
+        run.active = false;
+        run.status = 'FAILED';
+        run.lastError = errorMsg;
+      }
+      broadcastEvent<AgentFailedEvent>(MessageType.AGENT_FAILED_EVENT, {
+        runId,
+        error: errorMsg,
+        steps: run.steps,
+        timestamp: Date.now()
+      });
+      return undefined;
+    } finally {
+      tracker.dispose();
+      if (!currentAgentRun?.active) stopAgentKeepalive();
+    }
+  })();
+
+  return { ok: true, run, interruptedRunId };
 }
 
 /**
  * Handle asynchronous, job-based agent run requests (START_AGENT_REQUEST).
  *
- * Responds IMMEDIATELY with an acknowledgment and runId (<2ms) so the
- * original sendResponse channel is never kept pending across long-running LLM inference.
+ * Responds with an acknowledgment and runId so the original sendResponse
+ * channel is never kept pending across long-running LLM inference. If a
+ * previous run is still active it is cancelled first (the new instruction
+ * interrupts it) and its runId is reported as interruptedRunId.
  *
  * Bounded execution (runDemoAgentWithProvider) continues independently in the background,
  * broadcasting AGENT_PROGRESS_EVENT, AGENT_COMPLETED_EVENT, or AGENT_FAILED_EVENT.
@@ -623,117 +818,21 @@ router.register<StartAgentRequest>(MessageType.START_AGENT_REQUEST, async (
   _sender: chrome.runtime.MessageSender
 ): Promise<ExtensionResponse<StartAgentResponseData>> => {
   try {
-    // Prevent multiple concurrent agent runs
-    if (currentAgentRun && currentAgentRun.active) {
-      return {
-        success: false,
-        error: 'An agent run is already in progress',
-        data: {
-          runId: currentAgentRun.runId,
-          startedAt: currentAgentRun.startedAt
-        }
-      };
+    const outcome = await startAgentRun(payload);
+    if (!outcome.ok) {
+      return { success: false, error: outcome.error };
     }
-
-    let tabId = payload?.tabId;
-    let windowId = payload?.windowId;
-
-    if (tabId === undefined) {
-      const activeTab = await getActiveTab();
-      tabId = activeTab?.id;
-      windowId = activeTab?.windowId;
-    }
-
-    if (typeof tabId !== 'number' || isNaN(tabId)) {
-      return { success: false, error: 'No active tab found for demo agent' };
-    }
-
-    const runId = (payload?.runId && typeof payload.runId === 'string' && payload.runId.trim())
-      ? payload.runId.trim()
-      : `agent-run-${Date.now()}`;
-    const startedAt = Date.now();
-    const goalDescription = (payload?.goalDescription ?? '').trim() ||
-      'Search for laptops under ₹50,000';
-
-    currentAgentRun = {
-      runId,
-      active: true,
-      status: 'STARTING',
-      steps: [],
-      startedAt
-    };
-
-    // Start keepalive heartbeat while agent run is active
-    startAgentKeepalive();
-
-    // Run agent asynchronously in background without awaiting in the response handler
-    (async () => {
-      const tracker = createTabNavigationTracker(tabId, runId);
-      try {
-        const domProvider: DomPerceptionProvider = createDomProvider(tabId, tracker);
-        const result = await runDemoAgentWithProvider(
-          tabId,
-          windowId,
-          goalDescription,
-          domProvider,
-          (progress: AgentProgressEvent) => {
-            if (currentAgentRun && currentAgentRun.runId === runId) {
-              currentAgentRun.status = `${progress.phase}:${progress.status}`;
-            }
-            broadcastEvent(MessageType.AGENT_PROGRESS_EVENT, progress);
-          },
-          runId,
-          { navigationTracker: tracker, ...crossPageOptions(tabId, payload) }
-        );
-        if (result.visitedPages?.length) {
-          await persistVisitedPages(result.visitedPages);
-        }
-
-        if (currentAgentRun && currentAgentRun.runId === runId) {
-          currentAgentRun.active = false;
-          currentAgentRun.status = result.status;
-          currentAgentRun.steps = [...result.steps];
-          currentAgentRun.result = result;
-        }
-
-        broadcastEvent<AgentCompletedEvent>(MessageType.AGENT_COMPLETED_EVENT, {
-          runId,
-          result,
-          timestamp: Date.now()
-        });
-      } catch (err) {
-        const errorMsg = err instanceof Error ? err.message : 'Agent run failed unexpectedly';
-        if (currentAgentRun && currentAgentRun.runId === runId) {
-          currentAgentRun.active = false;
-          currentAgentRun.status = 'FAILED';
-          currentAgentRun.lastError = errorMsg;
-        }
-
-        broadcastEvent<AgentFailedEvent>(MessageType.AGENT_FAILED_EVENT, {
-          runId,
-          error: errorMsg,
-          steps: currentAgentRun?.steps ?? [],
-          timestamp: Date.now()
-        });
-      } finally {
-        tracker.dispose();
-        stopAgentKeepalive();
-      }
-    })();
-
-    // Immediate acknowledgment
     return {
       success: true,
       data: {
-        runId,
-        startedAt
+        runId: outcome.run.runId,
+        startedAt: outcome.run.startedAt,
+        ...(outcome.interruptedRunId
+          ? { interruptedRunId: outcome.interruptedRunId }
+          : {}),
       }
     };
   } catch (error) {
-    if (currentAgentRun && currentAgentRun.active) {
-      currentAgentRun.active = false;
-    }
-    stopAgentKeepalive();
     return {
       success: false,
       error: error instanceof Error ? error.message : 'Failed to start demo agent'
@@ -742,8 +841,36 @@ router.register<StartAgentRequest>(MessageType.START_AGENT_REQUEST, async (
 });
 
 /**
+ * Handle Stop requests (CANCEL_AGENT_REQUEST) from the popup Stop button.
+ * Aborts the active run's signal; the runner checks it before/after
+ * perception, planning/model calls, execution and navigation, and ends
+ * with a plain "Stopped." result. No further actions are taken.
+ */
+router.register<CancelAgentRequest>(MessageType.CANCEL_AGENT_REQUEST, async (
+  payload: CancelAgentRequest,
+  _sender: chrome.runtime.MessageSender
+): Promise<ExtensionResponse<CancelAgentResponseData>> => {
+  const run = currentAgentRun;
+  if (!run?.active || (payload?.runId && payload.runId !== run.runId)) {
+    return {
+      success: true,
+      data: { cancelled: false, runId: run?.runId },
+    };
+  }
+  cancelRun(run);
+  await awaitRunSettled(run, CANCEL_SETTLE_TIMEOUT_MS);
+  return {
+    success: true,
+    data: { cancelled: true, runId: run.runId },
+  };
+});
+
+/**
  * Handle agent status query requests (GET_AGENT_STATUS_REQUEST).
- * Allows popup to immediately inspect the current or latest agent run upon reopening.
+ * Allows popup to immediately inspect the current or latest agent run upon reopening,
+ * including its goal and terminal result so a reopened popup restores the
+ * running card (with Stop) or settles it accurately instead of showing
+ * an eternal "Running".
  */
 router.register(MessageType.GET_AGENT_STATUS_REQUEST, async (): Promise<ExtensionResponse<GetAgentStatusResponseData>> => {
   if (!currentAgentRun) {
@@ -759,7 +886,12 @@ router.register(MessageType.GET_AGENT_STATUS_REQUEST, async (): Promise<Extensio
       runId: currentAgentRun.runId,
       status: currentAgentRun.status,
       steps: currentAgentRun.steps,
-      lastError: currentAgentRun.lastError
+      lastError: currentAgentRun.lastError,
+      goal: currentAgentRun.goal,
+      tabId: currentAgentRun.tabId,
+      startedAt: currentAgentRun.startedAt,
+      result: currentAgentRun.result,
+      message: currentAgentRun.result?.message,
     }
   };
 });
@@ -767,8 +899,9 @@ router.register(MessageType.GET_AGENT_STATUS_REQUEST, async (): Promise<Extensio
 /**
  * Handle bounded demo agent run requests (RUN_AGENT_STEP_REQUEST).
  *
- * Chains: perceivePage → sanitize → ground → planNextStep(LocalAgentDriver)
- *         → executeAction → (repeat ≤ MAX_STEPS).
+ * Shares the single-active-task lifecycle: it cancels any active run
+ * first, registers itself as the current run (so Stop/status work), and
+ * awaits its own result before responding.
  *
  * Privacy invariants: sanitizePageRepresentation() is called inside
  * runDemoAgentWithProvider() before any data reaches the model.
@@ -778,35 +911,18 @@ router.register<RunAgentStepRequest>(MessageType.RUN_AGENT_STEP_REQUEST, async (
   _sender: chrome.runtime.MessageSender
 ): Promise<ExtensionResponse> => {
   try {
-    const activeTab = await getActiveTab();
-
-    if (!activeTab?.id) {
-      return { success: false, error: 'No active tab found for demo agent' };
+    const outcome = await startAgentRun(payload);
+    if (!outcome.ok) {
+      return { success: false, error: outcome.error };
     }
-
-    const tracker = createTabNavigationTracker(activeTab.id, `run-step-${Date.now()}`);
-    try {
-      const domProvider: DomPerceptionProvider = createDomProvider(activeTab.id, tracker);
-      const goalDescription = (payload?.goalDescription ?? '').trim() ||
-        'Search for laptops under ₹50,000';
-
-      const result = await runDemoAgentWithProvider(
-        activeTab.id,
-        activeTab.windowId,
-        goalDescription,
-        domProvider,
-        undefined,
-        undefined,
-        { navigationTracker: tracker, ...crossPageOptions(activeTab.id, payload as any) }
-      );
-      if (result.visitedPages?.length) {
-        await persistVisitedPages(result.visitedPages);
-      }
-
-      return { success: true, data: result };
-    } finally {
-      tracker.dispose();
+    const result = await outcome.run.promise;
+    if (!result) {
+      return {
+        success: false,
+        error: outcome.run.lastError ?? 'Demo agent failed',
+      };
     }
+    return { success: true, data: result };
   } catch (error) {
     return {
       success: false,

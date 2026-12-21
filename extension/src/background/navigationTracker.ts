@@ -16,6 +16,7 @@
  */
 
 import { isRestrictedUrl } from './chatContext.js';
+import { raceWithAbort, throwIfCancelled } from './taskControl.js';
 
 export type NavigationRecoveryErrorCode =
   | 'PAGE_NEVER_READY'
@@ -284,7 +285,20 @@ export class TabNavigationTracker {
    * Bounded wait for the document in the target tab to reach 'complete' status
    * and stabilize, without global fixed sleeps.
    */
-  waitForReady(options?: { timeoutMs?: number; settleMs?: number }): Promise<void> {
+  waitForReady(options?: { timeoutMs?: number; settleMs?: number; signal?: AbortSignal }): Promise<void> {
+    // Task cancellation ends the wait promptly. The shared in-flight wait
+    // promise itself is only raced, never poisoned, for other callers.
+    if (options?.signal) {
+      try {
+        throwIfCancelled(options.signal);
+      } catch (err) {
+        return Promise.reject(err);
+      }
+      return raceWithAbort(
+        this.waitForReady({ timeoutMs: options.timeoutMs, settleMs: options.settleMs }),
+        options.signal,
+      );
+    }
     if (this._isClosed) {
       return Promise.reject(new NavigationRecoveryError('TAB_CLOSED', `Tab ${this.tabId} was closed during task execution`));
     }

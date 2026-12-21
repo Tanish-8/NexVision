@@ -2037,3 +2037,47 @@ describe('domExecutor clearFirst regression — query-text-replace', () => {
 
 
 
+
+describe('executor task cancellation (Stop button)', () => {
+  const originalChrome = globalThis.chrome;
+  afterEach(() => {
+    globalThis.chrome = originalChrome;
+    vi.restoreAllMocks();
+  });
+
+  it('already-cancelled signal never dispatches the action', async () => {
+    const sendMessage = vi.fn();
+    globalThis.chrome = {
+      tabs: {
+        get: vi.fn().mockResolvedValue({ id: 10, url: 'https://example.com' }),
+        sendMessage,
+      },
+    } as any;
+    const controller = new AbortController();
+    controller.abort();
+    await expect(
+      executeAction(
+        { action: makeClickAction(makeTarget()), tabId: 10 },
+        { signal: controller.signal },
+      ),
+    ).rejects.toMatchObject({ name: 'TaskCancelledError' });
+    expect(sendMessage).not.toHaveBeenCalled();
+  });
+
+  it('cancel during execution IPC ends promptly instead of waiting for timeout', async () => {
+    globalThis.chrome = {
+      tabs: {
+        get: vi.fn().mockResolvedValue({ id: 10, url: 'https://example.com' }),
+        sendMessage: vi.fn().mockImplementation(() => new Promise(() => {})),
+      },
+    } as any;
+    const controller = new AbortController();
+    const pending = executeAction(
+      { action: makeClickAction(makeTarget()), tabId: 10 },
+      { signal: controller.signal, timeoutMs: 60000 },
+    );
+    await new Promise((r) => setTimeout(r, 20));
+    controller.abort();
+    await expect(pending).rejects.toMatchObject({ name: 'TaskCancelledError' });
+  });
+});

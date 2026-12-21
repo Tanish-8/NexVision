@@ -14,31 +14,55 @@ import type { ActionTarget } from '../shared/actions.js';
 import { normalizeInstruction } from '../assistant/intentRouter.js';
 
 const RISKY = /\b(pay|payment|checkout|buy|purchase|delete|erase|remove|send|submit|transfer|withdraw|book|reserve|confirm order|place order)\b/i;
-const OPEN_VERB = /\b(open|expand|show|click|select|view)\b/;
+const OPEN_VERB = /\b(open|expand|show|click|tap|press|select|view)\b/;
 const REFERENCE_ONLY = /^(that|this|it|second|third|first|cheapest|latest|same)( one)?$/;
 
 export interface OpenSectionGoal {
   readonly label: string;
 }
 
-/** Parses "Arrays wala section kholo" / "open the Arrays section" etc. */
-export function parseOpenSectionGoal(goalDescription: string): OpenSectionGoal | undefined {
+export interface SingleActionGoal extends OpenSectionGoal {
+  /** How to report completion: "clicked Continue" vs "opened Arrays". */
+  readonly verb: 'click' | 'open' | 'select';
+}
+
+/**
+ * Parses a simple single-action goal: click/tap/press/open/select a named
+ * visible control ("click continue", "Continue dabao", "Arrays wala section
+ * kholo"). Such goals execute exactly once and then terminate — they are
+ * never decomposed into multi-phase plans. Compound/multi-step goals and
+ * risky labels return undefined and keep the full planner + confirmation
+ * gates.
+ */
+export function parseSingleActionGoal(goalDescription: string): SingleActionGoal | undefined {
   const original = (goalDescription ?? '').trim();
   if (!original || RISKY.test(original)) return undefined;
-  // Compound search-and-act goals need the full planner.
+  // Compound search-and-act / sequenced goals need the full planner.
   if (/\b(search|find|look up)\b.*\b(and|then)\b/i.test(original)) return undefined;
+  if (/\b(and then|then|after that|afterwards)\b/i.test(original)) return undefined;
   const normalized = normalizeInstruction(original);
-  if (!OPEN_VERB.test(normalized)) return undefined;
+  const verbMatch = normalized.match(OPEN_VERB);
+  if (!verbMatch) return undefined;
   const label = normalized
-    .replace(/\b(open|expand|show|click|select|view)\b/g, ' ')
-    .replace(/\b(wala|wali|section|the|a|an|please|kar do|karo|me|to)\b/g, ' ')
+    .replace(/\b(open|expand|show|click|tap|press|select|view)\b/g, ' ')
+    .replace(/\b(wala|wali|section|the|a|an|please|kar do|karo|me|to|button|link|tab|on)\b/g, ' ')
     .replace(/[^a-z0-9 ]/g, ' ')
     .replace(/\s+/g, ' ')
     .trim();
   if (!label || REFERENCE_ONLY.test(label)) return undefined;
   if (label.split(' ').length > 6) return undefined;
   if (RISKY.test(label)) return undefined;
-  return { label };
+  const rawVerb = verbMatch[1];
+  const verb = rawVerb === 'select' ? 'select'
+    : rawVerb === 'click' || rawVerb === 'tap' || rawVerb === 'press' ? 'click'
+    : 'open';
+  return { label, verb };
+}
+
+/** Parses "Arrays wala section kholo" / "open the Arrays section" etc. */
+export function parseOpenSectionGoal(goalDescription: string): OpenSectionGoal | undefined {
+  const parsed = parseSingleActionGoal(goalDescription);
+  return parsed ? { label: parsed.label } : undefined;
 }
 
 function normalizeLabel(text: string): string {

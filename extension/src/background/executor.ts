@@ -24,6 +24,7 @@ import {
 } from '../shared/types.js';
 import { validateIntendedAction, type ActionType, type IntendedAction } from '../shared/actions.js';
 import { sendToTab } from '../shared/messaging.js';
+import { isTaskCancelledError, raceWithAbort, throwIfCancelled } from './taskControl.js';
 
 /** Default timeout for content-script execution IPC in milliseconds. */
 export const DEFAULT_EXECUTION_TIMEOUT_MS = 5000;
@@ -157,6 +158,9 @@ export async function executeAction(
 
   const action = validation.action;
 
+  // Task cancellation: never dispatch an action for a stopped task.
+  throwIfCancelled(options?.signal);
+
   // Stale Epoch / Navigation Invalidation Guard (M1 Requirement B)
   if (options?.navigationTracker && options.expectedEpoch !== undefined) {
     if (options.navigationTracker.isClosed) {
@@ -195,6 +199,8 @@ export async function executeAction(
 
   const { tabId } = tabResolution;
 
+  throwIfCancelled(options?.signal);
+
   // Double check epoch after tab resolution
   if (options?.navigationTracker && options.expectedEpoch !== undefined) {
     if (options.navigationTracker.isStale(options.expectedEpoch)) {
@@ -224,8 +230,14 @@ export async function executeAction(
 
   let response: ExtensionResponse<ExecutionResult>;
   try {
-    response = await Promise.race([ipcPromise, timeoutPromise]);
+    // Cancellation races the IPC: an already-dispatched click may still
+    // land, but the stopped task takes no further actions.
+    response = await raceWithAbort(
+      Promise.race([ipcPromise, timeoutPromise]),
+      options?.signal,
+    );
   } catch (error) {
+    if (isTaskCancelledError(error)) throw error;
     // If IPC transport dropped, check if navigation occurred during dispatch
     if (options?.navigationTracker && options.expectedEpoch !== undefined) {
       if (options.navigationTracker.isStale(options.expectedEpoch)) {

@@ -212,7 +212,7 @@ describe('cross-page opening integration', () => {
       },
     );
     expect(result.status).toBe('COMPLETED');
-    expect(result.message).toContain('Opened arrays');
+    expect(result.message).toBe('Done — opened Arrays.');
     expect(site.clicks).toEqual(['card-striver', 'elem-arrays']);
     expect(result.routePath).toContain("Striver's A2Z DSA Sheet");
     // Visited memory recorded without query strings.

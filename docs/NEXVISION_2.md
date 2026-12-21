@@ -69,6 +69,26 @@ intent router + goal compiler   extension/src/assistant/intentRouter.ts
   link or safe same-origin navigation) and verifies on arrival. The trash
   button clears it with the chat. No page dumps, screenshots, or secrets
   are stored.
+- **Single-action completion, Stop, and interruption.** A simple
+  click/tap/press/open/select instruction for a named visible control
+  (including Hinglish *"Continue dabao"*) is one grounded action, never a
+  decomposed multi-phase plan: it executes once, verifies the effect
+  (state change, navigation, element disappearance, or executor success),
+  and terminates immediately with a plain *"Done — clicked Continue."*
+  Repeating the same action with zero observable page change stops with a
+  plain explanation instead of looping. While a task runs, its card shows
+  a **Stop** button and the input stays enabled: Stop (or saying "stop")
+  cancels the run via an `AbortSignal` checked before/after perception,
+  planning/model calls, execution, and navigation hops — in-flight local
+  model fetches abort too — and the card settles as *"Stopped."* Sending a
+  new instruction interrupts the running task first (*"Stopped previous
+  task."*), then starts the new one. There is a single active task per
+  extension, with run IDs/generations so a stale result can never
+  overwrite a newer task. Closing and reopening the popup mid-task
+  restores the Running card with its Stop button if the background run is
+  still active, settles it from the background result if it finished, or
+  marks it Stopped if the service worker restarted — never eternal
+  "Running".
 - **Reliability decisions.** `reliability.ts` decides recovery after a failed
   or unchanged action: re-perceive, wait for the page to settle, try the next
   grounded candidate, ask the user, confirm, or stop — never repeat a failed
@@ -129,6 +149,9 @@ Then use the mic button in the NexVision popup. No account or API key needed.
   will ask for clarification instead of guessing. Already-open detection
   relies on `aria-expanded`/state, not visual inference.
 - Browser tasks remain bounded (few steps, `click`/`type`/`focus`).
+- Stop prevents any further actions, but a click that was already
+  dispatched to the page in the same instant may still land; the card
+  then honestly reads "Stopped." rather than claiming the click was undone.
 
 ## Test
 

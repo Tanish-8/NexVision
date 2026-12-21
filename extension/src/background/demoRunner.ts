@@ -61,7 +61,14 @@ import { createLlamaVisionAdapter } from './llamaVisionAdapter.js';
 import { captureVisibleTab } from './screenshot.js';
 import { executeAction } from './executor.js';
 import { decideRecovery, type RecoveryDecision } from '../assistant/reliability.js';
-import { parseOpenSectionGoal, findOpenSectionCandidate } from './openSection.js';
+import { parseOpenSectionGoal, parseSingleActionGoal, findOpenSectionCandidate } from './openSection.js';
+import {
+  TaskCancelledError,
+  isTaskCancelledError,
+  throwIfCancelled,
+  raceWithAbort,
+  abortableSleep,
+} from './taskControl.js';
 import {
   scoreRouteCandidates,
   decideRoute,
@@ -167,6 +174,7 @@ export interface DemoStep {
 
 export type DemoRunStatus =
   | 'COMPLETED'
+  | 'CANCELLED'
   | 'MAX_STEPS_REACHED'
   | 'PLAN_FAILED'
   | 'EXECUTION_FAILED'
@@ -232,6 +240,13 @@ export interface DemoRunnerOptions {
   routeModelTimeoutMs?: number;
   /** Internal mutable cross-page search state shared across steps. */
   crossPageState?: CrossPageSearchState;
+  /**
+   * Task cancellation signal (Stop button / new-instruction interruption).
+   * Checked before/after perception, planning/model calls, execution and
+   * navigation hops; in-flight local model fetches abort where feasible.
+   * A cancelled run returns status CANCELLED with message "Stopped.".
+   */
+  signal?: AbortSignal;
 }
 
 interface CrossPageAlternative {
@@ -311,15 +326,19 @@ export async function withPlanningTimeout<T>(
   promise: Promise<T>,
   timeoutMs: number,
   label = 'Planning',
+  signal?: AbortSignal,
 ): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
-    return await Promise.race([
-      promise,
-      new Promise<never>((_, reject) => {
-        timer = setTimeout(() => reject(new PlanningTimeoutError(label, timeoutMs)), timeoutMs);
-      }),
-    ]);
+    return await raceWithAbort(
+      Promise.race([
+        promise,
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(() => reject(new PlanningTimeoutError(label, timeoutMs)), timeoutMs);
+        }),
+      ]),
+      signal,
+    );
   } finally {
     if (timer) clearTimeout(timer);
   }
@@ -341,8 +360,10 @@ async function chooseRouteWithModel(
   const listing = candidates.slice(0, 6).map((c, i) =>
     `${i}. "${c.label}"${c.href ? ` -> ${new URL(c.href).pathname}` : ''}`,
   ).join('\n');
+  throwIfCancelled(options?.signal);
   try {
     const result = await withPlanningTimeout(client.chat({
+      signal: options?.signal,
       systemPrompt:
         'You choose a navigation route on a website. Reply with JSON only: ' +
         '{"choice": <index or null>, "confidence": <0 to 1>}. ' +
@@ -352,7 +373,7 @@ async function chooseRouteWithModel(
         'Which option most likely leads to a page containing the target section?',
       temperature: 0,
       maxTokens: 80,
-    }), timeoutMs, 'Route choice');
+    }), timeoutMs, 'Route choice', options?.signal);
     if (!result.success) return undefined;
     const match = result.content.match(/\{[\s\S]*\}/);
     if (!match) return undefined;
@@ -363,7 +384,8 @@ async function chooseRouteWithModel(
       return undefined;
     }
     return candidates[choice];
-  } catch {
+  } catch (err) {
+    if (isTaskCancelledError(err)) throw err;
     return undefined;
   }
 }
@@ -500,8 +522,10 @@ export async function verifyActionEffect(
   settleDelayMs = 400,
   execResult?: ExecutionResult,
   tracker?: TabNavigationTracker,
-  preExecEpoch?: number
+  preExecEpoch?: number,
+  signal?: AbortSignal
 ): Promise<DemoStepVerification> {
+  throwIfCancelled(signal);
   const valueMatch = execResult?.success && typeof execResult.valueMatch === 'boolean'
     ? execResult.valueMatch
     : undefined;
@@ -513,9 +537,10 @@ export async function verifyActionEffect(
 
   if (navigationOccurred && tracker) {
     try {
-      await tracker.waitForReady();
+      await tracker.waitForReady({ signal });
       tracker.recordRecovery();
     } catch (err) {
+      if (isTaskCancelledError(err)) throw err;
       return {
         verified: false,
         message: `Navigation recovery failed: ${err instanceof Error ? err.message : String(err)}`,
@@ -523,13 +548,15 @@ export async function verifyActionEffect(
       };
     }
   } else if (settleDelayMs > 0) {
-    await new Promise(resolve => setTimeout(resolve, settleDelayMs));
+    await abortableSleep(settleDelayMs, signal);
   }
 
+  throwIfCancelled(signal);
   let afterPage: PageRepresentation;
   try {
-    afterPage = await domProvider();
+    afterPage = await raceWithAbort(domProvider(), signal);
   } catch (err) {
+    if (isTaskCancelledError(err)) throw err;
     return {
       verified: false,
       message: `Re-perception failed: ${err instanceof Error ? err.message : String(err)}`,
@@ -676,6 +703,33 @@ export async function verifyActionEffect(
     message: 'Action completed',
     afterPage
   };
+}
+
+/**
+ * Compact signature of observable page state, for no-progress detection:
+ * same action + identical signature after it means the page did not change.
+ * URL query/fragment are excluded (tracking params churn without meaning).
+ */
+export function pageStateSignature(page: PageRepresentation | undefined): string {
+  if (!page) return '';
+  let path = '';
+  try {
+    const u = new URL(page.metadata?.url ?? '');
+    path = `${u.origin}${u.pathname}`;
+  } catch {
+    path = page.metadata?.url ?? '';
+  }
+  const elements = (page.elements ?? []).map((e) => [
+    e.id,
+    // Visible text catches carousel/content swaps that reuse element ids.
+    (e.visibleText ?? e.accessibleName ?? '').slice(0, 40),
+    e.state?.visible === false ? 'h' : 'v',
+    e.state?.expanded ? 'x' : '',
+    e.state?.selected ? 's' : '',
+    e.state?.checked ? 'c' : '',
+    e.state?.disabled ? 'd' : '',
+  ].join(':')).join('|');
+  return `${path}#${page.metadata?.title ?? ''}#${elements}`;
 }
 
 // ---------------------------------------------------------------------------
@@ -2252,6 +2306,8 @@ async function runOneStep(
   clarification?: { question: string; options: readonly string[] };
 }> {
   const tracker = options?.navigationTracker;
+  const signal = options?.signal;
+  throwIfCancelled(signal);
 
   // Immediate check for tab lifecycle state
   if (tracker) {
@@ -2294,8 +2350,9 @@ async function runOneStep(
     }
     if (tracker.status === 'loading') {
       try {
-        await tracker.waitForReady();
+        await tracker.waitForReady({ signal });
       } catch (waitErr: any) {
+        if (isTaskCancelledError(waitErr)) throw waitErr;
         return {
           step: {
             stepIndex,
@@ -2340,19 +2397,21 @@ async function runOneStep(
   // DOM-sufficient vision skip: probe DOM first (no screenshot required).
   let domProbe: PageRepresentation | undefined;
   try {
-    domProbe = await domProvider();
-  } catch {
+    domProbe = await raceWithAbort(domProvider(), signal);
+  } catch (probeErr) {
+    if (isTaskCancelledError(probeErr)) throw probeErr;
     // DOM probe failure — fall through to the standard perceivePage path
   }
 
   // If navigation occurred while probing DOM, wait for page ready and retry
   if (tracker && tracker.isStale(perceptionEpoch)) {
     try {
-      await tracker.waitForReady();
+      await tracker.waitForReady({ signal });
       tracker.recordRecovery();
       perceptionEpoch = tracker.epoch;
-      domProbe = await domProvider();
+      domProbe = await raceWithAbort(domProvider(), signal);
     } catch (recErr: any) {
+      if (isTaskCancelledError(recErr)) throw recErr;
       return {
         step: {
           stepIndex,
@@ -2393,18 +2452,19 @@ async function runOneStep(
     });
   }
 
-  let perceptionResult = await perceivePage(effectiveDomProvider, screenshotProvider, visionAdapter);
+  let perceptionResult = await perceivePage(effectiveDomProvider, screenshotProvider, visionAdapter, { signal });
 
   // Stale asynchronous perception check: if navigation occurred while perceivePage was running, discard & re-perceive
   if (tracker && tracker.isStale(perceptionEpoch)) {
     try {
-      await tracker.waitForReady();
+      await tracker.waitForReady({ signal });
       tracker.recordRecovery();
       perceptionEpoch = tracker.epoch;
-      domProbe = await domProvider();
+      domProbe = await raceWithAbort(domProvider(), signal);
       const freshDomProvider: DomPerceptionProvider = async () => domProbe as PageRepresentation;
-      perceptionResult = await perceivePage(freshDomProvider, screenshotProvider, visionAdapter);
+      perceptionResult = await perceivePage(freshDomProvider, screenshotProvider, visionAdapter, { signal });
     } catch (recErr: any) {
+      if (isTaskCancelledError(recErr)) throw recErr;
       return {
         step: {
           stepIndex,
@@ -2434,7 +2494,7 @@ async function runOneStep(
       timestamp: Date.now()
     });
     visionAdapter = nullVisionAdapter;
-    perceptionResult = await perceivePage(effectiveDomProvider, screenshotProvider, visionAdapter);
+    perceptionResult = await perceivePage(effectiveDomProvider, screenshotProvider, visionAdapter, { signal });
   }
 
   if (!perceptionResult.success) {
@@ -2579,8 +2639,9 @@ async function runOneStep(
     timestamp: Date.now()
   });
 
+  throwIfCancelled(signal);
   const isCompound = isCompoundSearchGoal(goal.description) || isItemRetrievalGoal(goal.description);
-  const openSectionGoal = parseOpenSectionGoal(goal.description);
+  const openSectionGoal = parseSingleActionGoal(goal.description);
   let plannerIntent: PlannerGoalIntent = openSectionGoal
     ? 'click'
     : isCompound
@@ -2661,6 +2722,8 @@ async function runOneStep(
     | { kind: 'back'; label: string }
     | undefined;
   let isCrossPageRouteAction = false;
+  let singleActionLabel: string | undefined;
+  let singleActionTargetId: string | undefined;
   if (openSectionGoal) {
     const label = openSectionGoal.label;
     const candidate = findOpenSectionCandidate(safePage, availableTargets, label);
@@ -2678,12 +2741,19 @@ async function runOneStep(
         timestamp: Date.now(),
       });
       if (created.success) {
+        const displayName =
+          (candidate.element.accessibleName || candidate.element.visibleText || label)
+            .replace(/\s+/g, ' ').trim() || label;
+        singleActionLabel = displayName;
+        singleActionTargetId = candidate.target.elementId;
+        const verbPast = openSectionGoal.verb === 'click' ? 'clicked'
+          : openSectionGoal.verb === 'select' ? 'selected' : 'opened';
         planResult = {
           status: 'ACTION',
           planId: `plan_${goal.id}_step_${stepIndex}`,
           action: created.action,
           targetElementId: candidate.target.elementId,
-          rationale: `Opened ${label}.`,
+          rationale: `Done — ${verbPast} ${displayName}.`,
         };
       }
     } else if (crossState) {
@@ -2881,14 +2951,17 @@ async function runOneStep(
     const planningTimeoutMs = options?.planningTimeoutMs ?? DEFAULT_PLANNING_TIMEOUT_MS;
     const driver = new LocalAgentDriver(
       options?.chatClient ?? { timeoutMs: planningTimeoutMs },
+      { signal },
     );
     try {
       planResult = await withPlanningTimeout(
         planNextStep(plannerInput, driver),
         planningTimeoutMs,
         'Planning',
+        signal,
       );
     } catch (err) {
+      if (isTaskCancelledError(err)) throw err;
       planResult = {
         status: 'FAILED',
         planId: `plan_${goal.id}_step_${stepIndex}`,
@@ -2977,11 +3050,11 @@ async function runOneStep(
     });
 
     try {
-      await tracker.waitForReady();
+      await tracker.waitForReady({ signal });
       tracker.recordRecovery();
       perceptionEpoch = tracker.epoch;
 
-      const freshDom = await domProvider();
+      const freshDom = await raceWithAbort(domProvider(), signal);
       const freshSanitized = sanitizePageRepresentation(freshDom);
       executionPage = freshSanitized.pageRepresentation;
       const freshTargets = buildAvailableTargets(executionPage, [], undefined);
@@ -3008,17 +3081,22 @@ async function runOneStep(
       };
       const refreshedDriver = new LocalAgentDriver(
         options?.chatClient ?? { timeoutMs: options?.planningTimeoutMs ?? DEFAULT_PLANNING_TIMEOUT_MS },
+        { signal },
       );
       const refreshedPlanResult = await withPlanningTimeout(
         planNextStep(refreshedPlannerInput, refreshedDriver),
         options?.planningTimeoutMs ?? DEFAULT_PLANNING_TIMEOUT_MS,
         'Planning',
-      ).catch((err: unknown) => ({
+        signal,
+      ).catch((err: unknown) => {
+        if (isTaskCancelledError(err)) throw err;
+        return ({
         status: 'FAILED' as const,
         planId: `plan_${goal.id}_step_${stepIndex}`,
         reason: 'MODEL_ERROR' as const,
         message: err instanceof Error ? err.message : 'Planning timed out',
-      }));
+        });
+      });
       if (refreshedPlanResult.status === 'ACTION') {
         actionToExecute = refreshedPlanResult.action;
         planSummary = {
@@ -3046,6 +3124,7 @@ async function runOneStep(
         };
       }
     } catch (recErr: any) {
+      if (isTaskCancelledError(recErr)) throw recErr;
       return {
         step: {
           stepIndex,
@@ -3059,6 +3138,7 @@ async function runOneStep(
   }
 
   // 6. Execution via Phase 3B executeAction
+  throwIfCancelled(signal);
   onProgress?.({
     runId,
     stepIndex,
@@ -3075,11 +3155,15 @@ async function runOneStep(
     // destination was validated same-origin before this point.
     let navigated = false;
     try {
+      throwIfCancelled(signal);
       navigated = syntheticNavigation.kind === 'url'
-        ? Boolean(await options?.navigateToUrl?.(syntheticNavigation.url))
-        : Boolean(await options?.navigateBack?.());
-      if (navigated && tracker) await tracker.waitForReady();
-    } catch {
+        ? Boolean(await raceWithAbort(
+            Promise.resolve(options?.navigateToUrl?.(syntheticNavigation.url)), signal))
+        : Boolean(await raceWithAbort(
+            Promise.resolve(options?.navigateBack?.()), signal));
+      if (navigated && tracker) await tracker.waitForReady({ signal });
+    } catch (navErr) {
+      if (isTaskCancelledError(navErr)) throw navErr;
       navigated = false;
     }
     execResult = navigated
@@ -3102,7 +3186,7 @@ async function runOneStep(
   } else {
     execResult = await executeAction(
       { action: actionToExecute, tabId },
-      { expectedEpoch: preExecEpoch, navigationTracker: tracker }
+      { expectedEpoch: preExecEpoch, navigationTracker: tracker, signal }
     );
   }
 
@@ -3131,7 +3215,8 @@ async function runOneStep(
       options?.verificationSettleMs,
       execResult,
       tracker,
-      preExecEpoch
+      preExecEpoch,
+      signal
     );
 
     if (execResult.success && typeof execResult.valueMatch === 'boolean') {
@@ -3221,7 +3306,25 @@ async function runOneStep(
     const afterTargets = buildAvailableTargets(afterPage, [], undefined);
     const afterCandidate = findOpenSectionCandidate(afterPage, afterTargets, openSectionGoal.label);
     if (afterCandidate?.alreadyExpanded) completed = true;
+    // Single-action auto-completion (live failure: "click continue" clicked
+    // but the task kept looping because a plain button is never
+    // "already expanded" and generic goal verification has no click
+    // postcondition). The user asked for exactly one grounded click on a
+    // named visible control; executor success + verified effect (state
+    // change, navigation, element disappearance, or the executor's own
+    // success confirmation) IS the completion. Terminate immediately —
+    // no extra perception/planning loop.
+    if (
+      singleActionLabel !== undefined &&
+      singleActionTargetId !== undefined &&
+      actionToExecute.type === 'click' &&
+      actionToExecute.target.elementId === singleActionTargetId &&
+      verificationSummary.verified
+    ) {
+      completed = true;
+    }
   }
+  throwIfCancelled(signal);
 
   return {
     step: {
@@ -3290,21 +3393,29 @@ export async function runDemoAgentWithProvider(
       : undefined
   );
   const ownsTracker = !options?.navigationTracker && tracker !== undefined;
+  const signal = options?.signal;
+  // Hoisted so the cancellation handler can report route/visited state.
+  let crossPageState: CrossPageSearchState | undefined;
 
   try {
+  throwIfCancelled(signal);
   // Phase B: Upfront Task Understanding & Decomposition (text-only, non-blocking fallback)
   let taskPlan: TaskPlan | undefined;
   try {
     // Open-section goals take the deterministic fast path; decomposition
     // would only add a slow model call.
+    // Simple single-action goals (click/tap/press/open/select a named
+    // control) are never decomposed into multi-phase plans.
     taskPlan = options?.taskPlan ?? (parseOpenSectionGoal(goalDescription)
       ? undefined
       : await withPlanningTimeout(
-          decomposeTaskGoal(goalDescription, { client: options?.chatClient }),
+          decomposeTaskGoal(goalDescription, { client: options?.chatClient, signal }),
           options?.decompositionTimeoutMs ?? DEFAULT_DECOMPOSITION_TIMEOUT_MS,
           'Task decomposition',
+          signal,
         ));
-  } catch {
+  } catch (decompErr) {
+    if (isTaskCancelledError(decompErr)) throw decompErr;
     taskPlan = undefined;
   }
 
@@ -3324,9 +3435,11 @@ export async function runDemoAgentWithProvider(
   let retryCountInCurrentPhase = 0;
   let lastActionSignature: string | undefined = undefined;
   let consecutiveSameActionCount = 0;
+  let lastAfterStateSignature: string | undefined = undefined;
+  let consecutiveNoProgressCount = 0;
 
   const openGoal = parseOpenSectionGoal(goalDescription);
-  const crossPageState = openGoal
+  crossPageState = openGoal
     ? (options?.crossPageState ?? createCrossPageState(options))
     : undefined;
   const crossExtras = () => crossPageState
@@ -3341,6 +3454,7 @@ export async function runDemoAgentWithProvider(
   console.log(`[NexVision DemoRunner] Dynamic step budget: ${stepBudget} (phases: ${taskPlan?.phases.length ?? 0})`);
 
   for (let stepIndex = 0; stepIndex < stepBudget; stepIndex++) {
+    throwIfCancelled(signal);
     // If all phases were marked completed in prior step, or active phase is verify_outcome, verify against settled page state
     const activePhaseCandidate = (taskPlan && Array.isArray(taskPlan.phases) && currentPhaseIndex < taskPlan.phases.length)
       ? taskPlan.phases[currentPhaseIndex]
@@ -3349,8 +3463,9 @@ export async function runDemoAgentWithProvider(
     if (taskPlan && (currentPhaseIndex >= taskPlan.phases.length || activePhaseCandidate?.intent === 'verify_outcome')) {
       let settledPage: PageRepresentation;
       try {
-        settledPage = await domProvider();
-      } catch {
+        settledPage = await raceWithAbort(domProvider(), signal);
+      } catch (settledErr) {
+        if (isTaskCancelledError(settledErr)) throw settledErr;
         settledPage = steps[steps.length - 1]?.verification?.afterPage ?? {
           schemaVersion: '1.0',
           metadata: {},
@@ -3454,7 +3569,10 @@ export async function runDemoAgentWithProvider(
     }
 
     if (failed) {
-      const reason = step.plan.rationale ?? 'Unknown failure';
+      const rawReason = step.plan.rationale ?? 'Unknown failure';
+      const reason = /^Done\b/.test(rawReason)
+        ? "That action didn't work on this page."
+        : rawReason;
       const isNavFailed =
         reason.includes('closed during task execution') ||
         reason.includes('restricted URL') ||
@@ -3508,13 +3626,45 @@ export async function runDemoAgentWithProvider(
         ...(activePhase?.fieldParameter?.fieldName ? { fulfilledParameter: activePhase.fieldParameter.fieldName } : {})
       });
 
-      // Loop / Repetition Protection: detect repeated ineffective actions
+      // Loop / Repetition Protection: detect repeated ineffective actions.
+      // A click's verification is optimistic, so also compare observable
+      // page state: repeating the same action with zero state change and
+      // no goal completion is a loop, not progress — stop and say so
+      // instead of perceiving/planning forever.
       const actionSig = `${safeAction.type}:${safeAction.target.elementId}:${activePhase?.phaseIndex ?? currentPhaseIndex}`;
-      if (actionSig === lastActionSignature && (!step.verification?.verified || phaseMilestoneResult?.satisfied === false)) {
+      const afterStateSignature = pageStateSignature(step.verification?.afterPage);
+      const repeatedSameAction = actionSig === lastActionSignature;
+      const stateUnchanged = afterStateSignature !== '' &&
+        afterStateSignature === lastAfterStateSignature;
+      if (repeatedSameAction && stateUnchanged && !completed) {
+        consecutiveNoProgressCount++;
+      } else {
+        consecutiveNoProgressCount = 0;
+      }
+      lastAfterStateSignature = afterStateSignature;
+      if (repeatedSameAction && (!step.verification?.verified || phaseMilestoneResult?.satisfied === false)) {
         consecutiveSameActionCount++;
       } else {
         lastActionSignature = actionSig;
         consecutiveSameActionCount = 1;
+      }
+
+      if (consecutiveNoProgressCount >= 1 && !completed) {
+        return {
+          status: 'PLAN_FAILED',
+          steps,
+          totalSteps: steps.length,
+          message: "I tried that, but the page didn't change, so I stopped instead of repeating it. Tell me the exact button or section name and I'll try that.",
+          recovery: decideRecovery({
+            outcome: 'no_change',
+            attempt: consecutiveNoProgressCount + 1,
+            maxAttempts: MAX_PHASE_RETRIES,
+            failedTargetIds: [safeAction.target.elementId],
+          }),
+          navigationCount: tracker?.navigationCount,
+          recoveryCount: tracker?.recoveryCount,
+          ...crossExtras(),
+        };
       }
 
       if (consecutiveSameActionCount > MAX_PHASE_RETRIES) {
@@ -3545,6 +3695,8 @@ export async function runDemoAgentWithProvider(
         retryCountInCurrentPhase = 0;
         consecutiveSameActionCount = 0;
         lastActionSignature = undefined;
+        consecutiveNoProgressCount = 0;
+        lastAfterStateSignature = undefined;
 
         console.log(`[NexVision DemoRunner] Phase '${activePhase.phaseId}' completed (${completedPhaseIds.length}/${taskPlan.phases.length}). Next phase index: ${currentPhaseIndex}`);
 
@@ -3593,9 +3745,9 @@ export async function runDemoAgentWithProvider(
 
               if (hasTransitionCandidate) {
                 // Wait 250ms for the 200ms opacity transition to settle completely
-                await new Promise(r => setTimeout(r, 250));
+                await abortableSleep(250, signal);
                 try {
-                  const settledPage = await domProvider();
+                  const settledPage = await raceWithAbort(domProvider(), signal);
                   const recheckOutcome = verifyWholeGoalOutcome({
                     goal,
                     taskPlan,
@@ -3623,7 +3775,8 @@ export async function runDemoAgentWithProvider(
                       recoveryCount: tracker?.recoveryCount
                     };
                   }
-                } catch {
+                } catch (recheckErr) {
+                  if (isTaskCancelledError(recheckErr)) throw recheckErr;
                   // Fall through to original failure
                 }
               }
@@ -3671,11 +3824,12 @@ export async function runDemoAgentWithProvider(
           status: 'COMPLETED',
           steps,
           totalSteps: steps.length,
-          message: openGoal && crossPageState && crossPageState.hops > 0
-            ? (step.plan.rationale?.includes('already open')
-                ? step.plan.rationale
-                : `Opened ${openGoal.label}.`)
-            : (step.plan.rationale ?? 'Goal completed'),
+          message: step.plan.rationale?.startsWith('Done —') ||
+              step.plan.rationale?.includes('already open')
+            ? step.plan.rationale
+            : openGoal && crossPageState && crossPageState.hops > 0
+              ? `Done — opened ${openGoal.label}.`
+              : (step.plan.rationale ?? 'Goal completed'),
           navigationCount: tracker?.navigationCount,
           recoveryCount: tracker?.recoveryCount,
           ...crossExtras(),
@@ -3702,6 +3856,24 @@ export async function runDemoAgentWithProvider(
     recoveryCount: tracker?.recoveryCount,
     ...crossExtras(),
   };
+  } catch (err) {
+    if (isTaskCancelledError(err) || signal?.aborted) {
+      return {
+        status: 'CANCELLED',
+        steps,
+        totalSteps: steps.length,
+        message: 'Stopped.',
+        navigationCount: tracker?.navigationCount,
+        recoveryCount: tracker?.recoveryCount,
+        ...(crossPageState
+          ? {
+              routePath: [...crossPageState.routePath],
+              visitedPages: [...crossPageState.visitedPages],
+            }
+          : {}),
+      };
+    }
+    throw err;
   } finally {
     if (ownsTracker && tracker) {
       tracker.dispose();

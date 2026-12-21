@@ -1,7 +1,7 @@
 /**
  * Focused unit tests for Service Worker keepalive heartbeat lifecycle:
  * 1. Keepalive starts when an agent run becomes active.
- * 2. Keepalive does not start for a rejected/concurrent agent run.
+ * 2. Keepalive does not start for a rejected run; a second run interrupts the first.
  * 3. Keepalive is cleared when an agent run completes.
  * 4. Keepalive is cleared when an agent run fails.
  * 5. Keepalive cannot be duplicated.
@@ -113,14 +113,27 @@ describe('Service Worker Keepalive Heartbeat Lifecycle', () => {
     expect(isAgentKeepaliveActive()).toBe(false);
   });
 
-  it('2b. Keepalive does not start a second interval for a concurrent agent run', async () => {
-    let resolveRunner: (value: any) => void;
-    const runnerPromise = new Promise((resolve) => {
-      resolveRunner = resolve;
+  it('2b. A second run interrupts the first; keepalive is not duplicated', async () => {
+    // Signal-aware mock runner: first run settles CANCELLED when aborted,
+    // second run stays pending until resolved by the test.
+    let resolveSecond: (value: any) => void;
+    const secondPromise = new Promise((resolve) => {
+      resolveSecond = resolve;
     });
-
+    let call = 0;
     vi.spyOn(demoRunnerModule, 'runDemoAgentWithProvider').mockImplementation(
-      () => runnerPromise as any
+      ((...args: any[]) => {
+        call++;
+        if (call === 1) {
+          const signal = args[6]?.signal as AbortSignal;
+          return new Promise((resolve) => {
+            signal.addEventListener('abort', () =>
+              resolve({ status: 'CANCELLED', steps: [], totalSteps: 0, message: 'Stopped.' }),
+            { once: true });
+          });
+        }
+        return secondPromise;
+      }) as any
     );
 
     globalThis.chrome = {
@@ -133,44 +146,45 @@ describe('Service Worker Keepalive Heartbeat Lifecycle', () => {
       }
     } as any;
 
-    // Start first run
     const firstResponse = await router.route(
       {
         type: MessageType.START_AGENT_REQUEST,
         payload: {
           tabId: 101,
           windowId: 202,
-          goalDescription: 'First run'
+          goalDescription: 'First run',
+          runId: 'run-first'
         } as StartAgentRequest,
         id: 'msg-run-1'
       },
       {} as chrome.runtime.MessageSender
     );
-
     expect(firstResponse.success).toBe(true);
     expect(isAgentKeepaliveActive()).toBe(true);
 
-    // Attempt second concurrent run
+    // New instruction interrupts the active run instead of being rejected.
     const secondResponse = await router.route(
       {
         type: MessageType.START_AGENT_REQUEST,
         payload: {
           tabId: 101,
           windowId: 202,
-          goalDescription: 'Second concurrent run'
+          goalDescription: 'Second run interrupts first',
+          runId: 'run-second'
         } as StartAgentRequest,
         id: 'msg-run-2'
       },
       {} as chrome.runtime.MessageSender
     );
 
-    expect(secondResponse.success).toBe(false);
-    expect(secondResponse.error).toContain('already in progress');
-    // Keepalive should still be active for the original run, not duplicated
+    expect(secondResponse.success).toBe(true);
+    expect(secondResponse.data.interruptedRunId).toBe('run-first');
+    expect(secondResponse.data.runId).toBe('run-second');
+    // Keepalive still active for the new run, not duplicated or cleared
+    // by the interrupted run settling.
     expect(isAgentKeepaliveActive()).toBe(true);
 
-    // Resolve first run
-    resolveRunner!({ status: 'COMPLETED', steps: [] });
+    resolveSecond!({ status: 'COMPLETED', steps: [], totalSteps: 0, message: 'Done.' });
     await new Promise((resolve) => setTimeout(resolve, 10));
     expect(isAgentKeepaliveActive()).toBe(false);
   });

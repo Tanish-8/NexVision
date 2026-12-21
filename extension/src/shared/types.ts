@@ -253,6 +253,8 @@ export const MessageType = {
   RUN_AGENT_STEP_RESPONSE: 'run-agent-step-response',
   START_AGENT_REQUEST: 'start-agent-request',
   START_AGENT_RESPONSE: 'start-agent-response',
+  CANCEL_AGENT_REQUEST: 'cancel-agent-request',
+  CANCEL_AGENT_RESPONSE: 'cancel-agent-response',
   AGENT_PROGRESS_EVENT: 'agent-progress-event',
   AGENT_COMPLETED_EVENT: 'agent-completed-event',
   AGENT_FAILED_EVENT: 'agent-failed-event',
@@ -345,6 +347,18 @@ export interface UnifiedPerceptionRequest {
 export interface RunAgentStepRequest {
   /** Natural-language goal description. */
   readonly goalDescription: string;
+  /** Optional target tab ID. Preferred over getActiveTab() when provided. */
+  readonly tabId?: number;
+  /** Optional target window ID for screenshot capture. */
+  readonly windowId?: number;
+  /** Optional caller-assigned run ID. */
+  readonly runId?: string;
+  /** Cross-page route scoring context terms from conversation memory. */
+  readonly contextTerms?: readonly string[];
+  /** User's clarification answer / preferred route hint. */
+  readonly routeHint?: string;
+  /** Local visited-page memory (sanitized origin+path + labels). */
+  readonly visitedPages?: readonly import('../assistant/conversationState.js').VisitedPageMemory[];
 }
 
 /** Request payload for starting a background agent run. */
@@ -369,6 +383,20 @@ export interface StartAgentRequest {
 export interface StartAgentResponseData {
   readonly runId: string;
   readonly startedAt: number;
+  /** Set when starting this run interrupted a previously active run. */
+  readonly interruptedRunId?: string;
+}
+
+/** Request payload for stopping the active agent run (Stop button). */
+export interface CancelAgentRequest {
+  /** Run to cancel; omitted cancels whatever run is active. */
+  readonly runId?: string;
+}
+
+/** Acknowledgment payload returned when a cancel request is handled. */
+export interface CancelAgentResponseData {
+  readonly cancelled: boolean;
+  readonly runId?: string;
 }
 
 /** Phases reported during agent step execution. */
@@ -431,6 +459,13 @@ export interface GetAgentStatusResponseData {
   readonly status?: string;
   readonly steps?: readonly import('../background/demoRunner.js').DemoStep[];
   readonly lastError?: string;
+  /** Goal of the current/latest run, for popup restore after reopen. */
+  readonly goal?: string;
+  readonly tabId?: number;
+  readonly startedAt?: number;
+  /** Terminal result of the latest run, when it has finished. */
+  readonly result?: import('../background/demoRunner.js').DemoRunResult;
+  readonly message?: string;
 }
 
 
@@ -563,6 +598,8 @@ export interface ExecuteActionRequest {
 export interface ExecuteActionOptions {
   readonly timeoutMs?: number;
   readonly expectedEpoch?: number;
+  /** Task cancellation signal; checked before dispatch and raced during IPC. */
+  readonly signal?: AbortSignal;
   readonly navigationTracker?: {
     isStale(epoch: number): boolean;
     isClosed?: boolean;
