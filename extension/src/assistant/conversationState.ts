@@ -1,8 +1,8 @@
 /**
  * NexVision 2.0 — local conversation state / entity memory.
- * Pure functions + a storage-adapter interface. The popup keeps state in
- * memory for the session; a chrome.storage.local adapter can be added later
- * without changing callers (that would need the "storage" permission).
+ * Pure functions + a storage-adapter interface. The popup persists this
+ * state (with chat messages) in chrome.storage.local so reopening the
+ * popup restores the conversation; storage stays on-device only.
  */
 import {
   normalizeInstruction,
@@ -125,12 +125,25 @@ export function deserializeState(raw: string): ConversationState {
       sessionGoal: typeof parsed.sessionGoal === 'string' ? parsed.sessionGoal : undefined,
       entities: Array.isArray(parsed.entities)
         ? parsed.entities.filter((e): e is AssistantEntityRef =>
-            Boolean(e && typeof e.id === 'string' && typeof e.title === 'string'))
+            Boolean(e && typeof e.id === 'string' && typeof e.title === 'string')).slice(-MAX_ENTITIES)
         : [],
-      preferences: parsed.preferences && typeof parsed.preferences === 'object' ? parsed.preferences : {},
+      preferences: parsed.preferences && typeof parsed.preferences === 'object'
+        ? Object.fromEntries(
+            Object.entries(parsed.preferences as Record<string, unknown>)
+              .filter(([, v]) => typeof v === 'string')
+              .slice(0, 20),
+          ) as Record<string, string>
+        : {},
       completedSteps: Array.isArray(parsed.completedSteps)
-        ? parsed.completedSteps.filter((s): s is string => typeof s === 'string')
+        ? parsed.completedSteps.filter((s): s is string => typeof s === 'string').slice(-MAX_STEPS)
         : [],
+      pendingGoal: parsed.pendingGoal && typeof parsed.pendingGoal === 'object' &&
+          typeof (parsed.pendingGoal as CompiledGoal).goal === 'string' &&
+          typeof (parsed.pendingGoal as CompiledGoal).original === 'string' &&
+          ((parsed.pendingGoal as CompiledGoal).route === 'clarify' ||
+           (parsed.pendingGoal as CompiledGoal).route === 'confirm')
+        ? (parsed.pendingGoal as CompiledGoal)
+        : undefined,
       summary: typeof parsed.summary === 'string' ? parsed.summary : '',
       turnCount: typeof parsed.turnCount === 'number' ? parsed.turnCount : 0,
     };

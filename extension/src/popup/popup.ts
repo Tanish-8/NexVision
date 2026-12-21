@@ -29,6 +29,9 @@ import {
   transcribeWithLocalWhisper, shortenForSpeech, selectLocalVoice,
   transitionVoiceState, type VoiceState,
 } from '../assistant/voice.js';
+import {
+  ChromePopupStorage, type PopupStorageAdapter,
+} from './persistence.js';
 
 // ---------------------------------------------------------------------------
 // Type Definitions
@@ -65,6 +68,7 @@ export function getDomElements() {
     aiStatusPill:     document.getElementById('ai-status-pill') as HTMLElement | null,
     aiStatusText:     document.getElementById('ai-status-text') as HTMLElement | null,
     toggleInspector:  document.getElementById('toggle-inspector-btn') as HTMLButtonElement | null,
+    clearChatBtn:     document.getElementById('clear-chat-btn') as HTMLButtonElement | null,
     inspectorDrawer:  document.getElementById('inspector-drawer') as HTMLElement | null,
 
     modeChatBtn:      document.getElementById('mode-chat-btn') as HTMLButtonElement | null,
@@ -125,6 +129,78 @@ let mediaRecorder: MediaRecorder | null = null;
 let mediaStream: MediaStream | null = null;
 let recordedChunks: Blob[] = [];
 let voiceCancelled = false;
+let popupStorage: PopupStorageAdapter = new ChromePopupStorage();
+let restoringPersistedChat = false;
+
+export function _setPopupStorageForTesting(storage: PopupStorageAdapter): void {
+  popupStorage = storage;
+}
+
+function persistChatSoon(): void {
+  if (restoringPersistedChat) return;
+  void popupStorage.save(sessionMessages, assistantState);
+}
+
+/** Restores chat + conversation state saved in chrome.storage.local. */
+export async function restorePersistedChat(): Promise<void> {
+  const persisted = await popupStorage.load();
+  if (!persisted.messages.length && persisted.assistantState.turnCount === 0) return;
+  restoringPersistedChat = true;
+  try {
+    sessionMessages.length = 0;
+    sessionMessages.push(...persisted.messages);
+    assistantState = persisted.assistantState;
+    pendingCompiled = assistantState.pendingGoal ?? null;
+    const els = getDomElements();
+    if (els.messagesList) els.messagesList.innerHTML = '';
+    if (els.welcomeCard && persisted.messages.length) els.welcomeCard.style.display = 'none';
+    for (const msg of persisted.messages) renderMessage(msg);
+  } finally {
+    restoringPersistedChat = false;
+  }
+}
+
+/** Clears visible chat, conversation memory, and local storage. */
+export async function clearChat(): Promise<void> {
+  sessionMessages.length = 0;
+  processedTerminalRuns.clear();
+  assistantState = createConversationState();
+  pendingCompiled = null;
+  activeRunId = null;
+  const els = getDomElements();
+  if (els.messagesList) els.messagesList.innerHTML = '';
+  if (els.welcomeCard) els.welcomeCard.style.display = '';
+  await popupStorage.clear();
+}
+
+/**
+ * One concise plain-language task outcome. Internal codes, element ids and
+ * pipeline jargon never reach the primary message.
+ */
+export function formatTaskResultText(status: string, message: string, goal = ''): string {
+  const clean = (message ?? '')
+    .replace(/\b(?:PLAN_FAILED|EXECUTION_FAILED|PERCEPTION_FAILED|NAVIGATION_FAILED|MAX_STEPS_REACHED)\b/g, '')
+    .replace(/\belem-\d+\b/g, 'that element')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (status === 'COMPLETED') {
+    const detail = clean.replace(/^whole goal verified:\s*/i, '').replace(/\s+and verified$/i, '');
+    return detail && !/^(goal|task) (completed|satisfied)/i.test(detail) ? `Done — ${detail}` : 'Done.';
+  }
+  if (/already open/i.test(clean)) return clean;
+  if (/timed out|timeout/i.test(clean)) {
+    return "That took too long, so I stopped. Please try again, or tell me the exact section name.";
+  }
+  if (/does not accept text input|not interactive|no feasible|no actionable|not found/i.test(clean)) {
+    return goal
+      ? `I couldn't do that on this page. Try naming the exact button or section you want.`
+      : "I couldn't do that on this page. Try naming the exact button or section you want.";
+  }
+  if (status === 'MAX_STEPS_REACHED') {
+    return "I stopped before finishing. Tell me the next step and I'll continue.";
+  }
+  return "I couldn't finish that. Please try again with the exact name of what to open or select.";
+}
 
 export function _resetStateForTesting(): void {
   activeRunId = null;
@@ -273,6 +349,7 @@ function renderMessage(msg: ChatMessage): void {
 
   els.messagesList.appendChild(wrapper);
   scrollToBottom();
+  persistChatSoon();
 }
 
 function renderTaskCardHtml(taskData: NonNullable<ChatMessage['taskData']>, timeStr: string): string {
@@ -391,6 +468,7 @@ function updateTaskCardInDom(taskData: NonNullable<ChatMessage['taskData']>): vo
     }
     resultEl.textContent = taskData.resultText;
   }
+  persistChatSoon();
 }
 
 function escapeHtml(str: string): string {
@@ -479,7 +557,9 @@ export async function submitChatMessage(text: string, displayText?: string): Pro
     setThinking(false);
 
     if (res.success && res.data?.reply) {
-      const composed = composeAnswer(res.data.reply);
+      const composed = composeAnswer(res.data.reply, undefined, {
+        detailRequested: /\b(detail|details|explain|elaborate|in depth|more about|why|how does|how do)\b/i.test(userText),
+      });
       const assistantMsg: ChatMessage = {
         id: `asst-${Date.now()}`,
         sender: 'assistant',
@@ -1134,7 +1214,14 @@ export function handleProgress(event: AgentProgressEvent): void {
   }
 
   const stepPrefix = (event.stepIndex > 0) ? `[Step ${event.stepIndex + 1}] ` : '';
-  const displayMsg = `${stepPrefix}${event.message}`;
+  const plainPhaseMessage = event.status === 'failed'
+    ? (event.phase === 'planning' ? "Couldn't prepare that action"
+      : event.phase === 'perception' ? "Couldn't read this page"
+      : event.phase === 'execution' ? "That action didn't work"
+      : event.phase === 'verification' ? "Couldn't confirm the result"
+      : "Something went wrong")
+    : event.message;
+  const displayMsg = `${stepPrefix}${plainPhaseMessage}`;
 
   activeMsg.taskData.phases[event.phase] = {
     status: event.status === 'completed' ? 'completed' : (event.status === 'failed' ? 'failed' : 'running'),
@@ -1174,16 +1261,12 @@ export function handleCompleted(event: AgentCompletedEvent): void {
   const metaParts = [durationStr, actionStr].filter(Boolean).join(' · ');
   const metaText = metaParts ? ` (${metaParts})` : '';
 
-  let statusText = '';
-  if (isCompleted) {
-    statusText = `✓ Completed${metaText} — ${event.result.message}`;
-  } else if (event.result.status === 'MAX_STEPS_REACHED') {
-    statusText = `Stopped after ${event.result.totalSteps} steps${metaText} — ${event.result.message}`;
-  } else if (event.result.status === 'PERCEPTION_FAILED') {
-    statusText = `Perception failed — ${event.result.message}`;
-  } else {
-    statusText = `Stopped (${event.result.status})${metaText} — ${event.result.message}`;
-  }
+  void metaText;
+  const statusText = formatTaskResultText(
+    event.result.status,
+    event.result.message,
+    activeMsg?.taskData?.goal ?? '',
+  );
 
   setAgentStatus(
     statusText,
@@ -1212,17 +1295,8 @@ export function handleCompleted(event: AgentCompletedEvent): void {
     updateTaskCardInDom(activeMsg.taskData);
   }
 
-  // Display actual final result in conversation
-  const resultChatMsg: ChatMessage = {
-    id: `result-${Date.now()}`,
-    sender: 'assistant',
-    mode: 'task',
-    isError: !isCompleted,
-    text: statusText,
-    timestamp: Date.now()
-  };
-  sessionMessages.push(resultChatMsg);
-  renderMessage(resultChatMsg);
+  // Single outcome message lives in the task card (no duplicate bubble).
+  persistChatSoon();
 
   if (els.sendBtn) els.sendBtn.disabled = false;
   if (els.runAgentBtn) {
@@ -1244,7 +1318,7 @@ export function handleFailed(event: AgentFailedEvent): void {
     renderSteps(event.steps);
   }
 
-  const errorText = `✕ Execution error: ${event.error}`;
+  const errorText = formatTaskResultText('FAILED', event.error);
   setAgentStatus(errorText, 'error');
 
   const activeMsg = sessionMessages.find(
@@ -1260,7 +1334,7 @@ export function handleFailed(event: AgentFailedEvent): void {
       if (activeMsg.taskData.phases[p]?.status === 'running') {
         activeMsg.taskData.phases[p] = {
           status: 'failed',
-          message: event.error
+          message: "That action didn't work"
         };
       }
     }
@@ -1268,16 +1342,7 @@ export function handleFailed(event: AgentFailedEvent): void {
     updateTaskCardInDom(activeMsg.taskData);
   }
 
-  const errorChatMsg: ChatMessage = {
-    id: `error-${Date.now()}`,
-    sender: 'assistant',
-    mode: 'task',
-    isError: true,
-    text: errorText,
-    timestamp: Date.now()
-  };
-  sessionMessages.push(errorChatMsg);
-  renderMessage(errorChatMsg);
+  persistChatSoon();
 
   if (els.sendBtn) els.sendBtn.disabled = false;
   if (els.runAgentBtn) {
@@ -1389,6 +1454,7 @@ export function init(): void {
   els.modeTaskBtn?.addEventListener('click', () => setMode('task'));
 
   els.sendBtn?.addEventListener('click', handleSend);
+  els.clearChatBtn?.addEventListener('click', () => { void clearChat(); });
   els.micBtn?.addEventListener('click', () => { void toggleVoiceRecording(); });
   els.voiceCancelBtn?.addEventListener('click', cancelVoice);
   els.speakerBtn?.addEventListener('click', toggleVoiceReplies);
@@ -1424,6 +1490,7 @@ export function init(): void {
     });
   }
 
+  void restorePersistedChat();
   checkLocalAiHealth();
   syncAgentStatus();
 }

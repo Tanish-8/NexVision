@@ -22,20 +22,31 @@ export function stripJargon(text: string): string {
   return out.replace(/\s+/g, ' ').trim();
 }
 
-function firstSentences(text: string, maxChars: number): string {
+function firstSentences(text: string, maxChars: number, maxSentences = Number.POSITIVE_INFINITY): string {
   const clean = stripJargon(text).replace(/[*_`#>]/g, '').trim();
-  if (clean.length <= maxChars) return clean;
   const sentences = clean.match(/[^.!?]+[.!?]+/g) ?? [clean];
+  if (clean.length <= maxChars && sentences.length <= maxSentences) return clean;
   let out = '';
+  let used = 0;
   for (const sentence of sentences) {
+    if (used >= maxSentences) break;
     if ((out + sentence).trim().length > maxChars) break;
     out += sentence;
+    used++;
   }
   return (out.trim() || `${clean.slice(0, maxChars - 1)}…`).trim();
 }
 
-export function composeAnswer(answer: string, detail?: string): ComposedResponse {
-  const text = firstSentences(answer, 700) || 'I could not find that on this page.';
+export function composeAnswer(
+  answer: string,
+  detail?: string,
+  options?: { detailRequested?: boolean },
+): ComposedResponse {
+  // Necessary-only by default: at most 2 short sentences for simple Q&A.
+  // Longer answers only when the user explicitly asked for detail.
+  const text = (options?.detailRequested
+    ? firstSentences(answer, 900, 6)
+    : firstSentences(answer, 340, 2)) || 'I could not find that on this page.';
   return {
     text,
     voiceText: firstSentences(text, 220),

@@ -47,6 +47,7 @@ import {
   buildUnavailablePageContext,
   buildPageChatContext,
   buildChatUserPrompt,
+  guardNumericClaims,
   CHAT_SYSTEM_PROMPT
 } from './chatContext.js';
 import { executeChatResearch } from './chatResearcher.js';
@@ -912,7 +913,7 @@ router.register<ChatRequest>(MessageType.CHAT_REQUEST, async (
       return {
         success: true,
         data: {
-          reply: response.content.trim(),
+          reply: guardNumericClaims(response.content.trim(), pageContextText ?? '', userMessage),
           model: 'qwen2.5-vl-3b',
           pageTitle: tabTitle,
           pageUrl: tabUrl,

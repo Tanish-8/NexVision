@@ -19,7 +19,7 @@
 
 import type { PageRepresentation, PageElement, ElementRole, AgentProgressEvent, ExecutionResult } from '../shared/types.js';
 import type { ActionTarget, IntendedAction } from '../shared/actions.js';
-import { resolveActionTarget } from '../shared/actions.js';
+import { resolveActionTarget, createIntendedAction } from '../shared/actions.js';
 import { groundVisualObservations } from '../shared/grounding.js';
 import type { CoordinateSpaceMetadata } from '../shared/coordinates.js';
 import type {
@@ -56,6 +56,7 @@ import { createLlamaVisionAdapter } from './llamaVisionAdapter.js';
 import { captureVisibleTab } from './screenshot.js';
 import { executeAction } from './executor.js';
 import { decideRecovery, type RecoveryDecision } from '../assistant/reliability.js';
+import { parseOpenSectionGoal, findOpenSectionCandidate } from './openSection.js';
 import { TabNavigationTracker, createTabNavigationTracker, NavigationRecoveryError } from './navigationTracker.js';
 
 // ---------------------------------------------------------------------------
@@ -175,6 +176,10 @@ export interface DemoRunnerOptions {
   phaseState?: PhaseExecutionState;
   /** Optional navigation tracker for active task navigation management and recovery. */
   navigationTracker?: TabNavigationTracker;
+  /** Cap for one LLM planning phase in ms. Default: 30000. Fast-path goals skip the model entirely. */
+  planningTimeoutMs?: number;
+  /** Cap for upfront task decomposition in ms. Default: 15000. */
+  decompositionTimeoutMs?: number;
 }
 
 /**
@@ -188,6 +193,40 @@ export interface DemoRunnerOptions {
  * 65,000 ms provides ~23% safety headroom above measured latency under local load.
  */
 export const DEFAULT_DEMO_VISION_TIMEOUT_MS = 65000;
+
+/**
+ * Latency caps for model calls in one task. Live test: decomposition +
+ * planning with 120s client timeouts took 100.2s before failing. A single
+ * planning phase is capped at 30s and decomposition at 15s; deterministic
+ * fast-path goals (open a named section) skip both model calls.
+ */
+export const DEFAULT_PLANNING_TIMEOUT_MS = 30000;
+export const DEFAULT_DECOMPOSITION_TIMEOUT_MS = 15000;
+
+export class PlanningTimeoutError extends Error {
+  constructor(label: string, timeoutMs: number) {
+    super(`${label} timed out after ${timeoutMs}ms`);
+    this.name = 'PlanningTimeoutError';
+  }
+}
+
+export async function withPlanningTimeout<T>(
+  promise: Promise<T>,
+  timeoutMs: number,
+  label = 'Planning',
+): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new PlanningTimeoutError(label, timeoutMs)), timeoutMs);
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
 
 // ---------------------------------------------------------------------------
 // DOM-Sufficient Vision Skip Guard
@@ -2377,9 +2416,12 @@ async function runOneStep(
   });
 
   const isCompound = isCompoundSearchGoal(goal.description) || isItemRetrievalGoal(goal.description);
-  let plannerIntent: PlannerGoalIntent = isCompound
-    ? (isPostSearchPhase(history) ? 'click' : 'custom')
-    : 'search';
+  const openSectionGoal = parseOpenSectionGoal(goal.description);
+  let plannerIntent: PlannerGoalIntent = openSectionGoal
+    ? 'click'
+    : isCompound
+      ? (isPostSearchPhase(history) ? 'click' : 'custom')
+      : 'search';
 
   const activePhase = options?.phaseState?.activePhase ?? resolveActivePhase(goal, undefined, history);
   if (activePhase) {
@@ -2444,8 +2486,56 @@ async function runOneStep(
   console.log(
     `[NexVision DemoRunner] Step ${stepIndex}: history length = ${history?.length ?? 0}`
   );
-  const driver = new LocalAgentDriver();
-  const planResult = await planNextStep(plannerInput, driver);
+  // Deterministic fast path: open/expand/show a named visible section is a
+  // grounded click (or already-open report) — no LLM planning, no typing
+  // into buttons, no 100s model wait.
+  let planResult: PlannerResult | undefined;
+  if (openSectionGoal) {
+    const candidate = findOpenSectionCandidate(safePage, availableTargets, openSectionGoal.label);
+    if (candidate?.alreadyExpanded) {
+      planResult = {
+        status: 'COMPLETED',
+        planId: `plan_${goal.id}_step_${stepIndex}`,
+        summary: `${openSectionGoal.label} is already open.`,
+      };
+    } else if (candidate) {
+      const created = createIntendedAction({
+        id: `intent_${candidate.target.observationId}_click`,
+        type: 'click',
+        target: candidate.target,
+        timestamp: Date.now(),
+      });
+      if (created.success) {
+        planResult = {
+          status: 'ACTION',
+          planId: `plan_${goal.id}_step_${stepIndex}`,
+          action: created.action,
+          targetElementId: candidate.target.elementId,
+          rationale: `Opening the visible "${openSectionGoal.label}" section`,
+        };
+      }
+    }
+  }
+  if (!planResult) {
+    const planningTimeoutMs = options?.planningTimeoutMs ?? DEFAULT_PLANNING_TIMEOUT_MS;
+    const driver = new LocalAgentDriver(
+      options?.chatClient ?? { timeoutMs: planningTimeoutMs },
+    );
+    try {
+      planResult = await withPlanningTimeout(
+        planNextStep(plannerInput, driver),
+        planningTimeoutMs,
+        'Planning',
+      );
+    } catch (err) {
+      planResult = {
+        status: 'FAILED',
+        planId: `plan_${goal.id}_step_${stepIndex}`,
+        reason: 'MODEL_ERROR',
+        message: err instanceof Error ? err.message : 'Planning timed out',
+      } as PlannerResult;
+    }
+  }
 
   let planSummary: DemoStepPlan = {
     status: planResult.status,
@@ -2555,7 +2645,19 @@ async function runOneStep(
           availableTargets: freshTargets
         }
       };
-      const refreshedPlanResult = await planNextStep(refreshedPlannerInput, driver);
+      const refreshedDriver = new LocalAgentDriver(
+        options?.chatClient ?? { timeoutMs: options?.planningTimeoutMs ?? DEFAULT_PLANNING_TIMEOUT_MS },
+      );
+      const refreshedPlanResult = await withPlanningTimeout(
+        planNextStep(refreshedPlannerInput, refreshedDriver),
+        options?.planningTimeoutMs ?? DEFAULT_PLANNING_TIMEOUT_MS,
+        'Planning',
+      ).catch((err: unknown) => ({
+        status: 'FAILED' as const,
+        planId: `plan_${goal.id}_step_${stepIndex}`,
+        reason: 'MODEL_ERROR' as const,
+        message: err instanceof Error ? err.message : 'Planning timed out',
+      }));
       if (refreshedPlanResult.status === 'ACTION') {
         actionToExecute = refreshedPlanResult.action;
         planSummary = {
@@ -2789,9 +2891,15 @@ export async function runDemoAgentWithProvider(
   // Phase B: Upfront Task Understanding & Decomposition (text-only, non-blocking fallback)
   let taskPlan: TaskPlan | undefined;
   try {
-    taskPlan = options?.taskPlan ?? await decomposeTaskGoal(goalDescription, {
-      client: options?.chatClient
-    });
+    // Open-section goals take the deterministic fast path; decomposition
+    // would only add a slow model call.
+    taskPlan = options?.taskPlan ?? (parseOpenSectionGoal(goalDescription)
+      ? undefined
+      : await withPlanningTimeout(
+          decomposeTaskGoal(goalDescription, { client: options?.chatClient }),
+          options?.decompositionTimeoutMs ?? DEFAULT_DECOMPOSITION_TIMEOUT_MS,
+          'Task decomposition',
+        ));
   } catch {
     taskPlan = undefined;
   }
@@ -2860,6 +2968,7 @@ export async function runDemoAgentWithProvider(
           steps,
           totalSteps: steps.length,
           message: goalOutcome.rationale,
+          recovery: decideRecovery({ outcome: 'no_change', attempt: steps.length, maxAttempts: MAX_PHASE_RETRIES }),
           navigationCount: tracker?.navigationCount,
           recoveryCount: tracker?.recoveryCount
         };
@@ -3091,6 +3200,7 @@ export async function runDemoAgentWithProvider(
                 steps,
                 totalSteps: steps.length,
                 message: goalOutcome.rationale,
+                recovery: decideRecovery({ outcome: 'no_change', attempt: steps.length, maxAttempts: MAX_PHASE_RETRIES }),
                 navigationCount: tracker?.navigationCount,
                 recoveryCount: tracker?.recoveryCount
               };
@@ -3141,6 +3251,7 @@ export async function runDemoAgentWithProvider(
     steps,
     totalSteps: steps.length,
     message: `Reached maximum of ${stepBudget} steps`,
+    recovery: decideRecovery({ outcome: 'no_change', attempt: steps.length, maxAttempts: MAX_PHASE_RETRIES }),
     navigationCount: tracker?.navigationCount,
     recoveryCount: tracker?.recoveryCount
   };

@@ -28,12 +28,25 @@ intent router + goal compiler   extension/src/assistant/intentRouter.ts
   needing the model. An optional structured local-model refinement contract is
   defined in `intentRouter.ts`; it can never downgrade a confirmation gate.
 - **Conversation memory.** `conversationState.ts` keeps the session goal,
-  result entities, preferences, and completed steps, and resolves references
-  like *"that one"*, *"second one"*, *"cheaper one"*, *"latest one"*. State is
-  in-memory per popup session in Phase 1, behind a storage-adapter interface
-  (persistent `chrome.storage.local` would need the `storage` permission).
+  result entities, preferences, pending clarification/confirmation, and
+  completed steps, and resolves references like *"that one"*, *"second
+  one"*, *"cheaper one"*, *"latest one"*. Chat messages and this state are
+  persisted in `chrome.storage.local` (the `storage` permission) so closing
+  and reopening the popup restores the conversation. Storage is on-device
+  only: no cloud, no sync, no telemetry. History is capped (50 messages),
+  raw page dumps/screenshots/research evidence are never stored, and the
+  trash button in the popup header clears messages + memory + storage.
 - **Necessary-only responses.** `responseComposer.ts` produces answer-first,
-  jargon-free text plus a short voice summary. Detail stays separate.
+  jargon-free text plus a short voice summary. Simple page Q&A is capped to
+  two short sentences unless detail is requested. URL query/fragment values
+  are stripped from page context, visible numbers keep their labels, and a
+  deterministic numeric guard removes/corrects unsupported number claims.
+- **Open-section fast path.** "Open/expand/show <named section>" (including
+  Hinglish *"Arrays wala section kholo"*) clicks the grounded visible
+  candidate directly — or reports it is already open — without an LLM
+  planning call. Invalid type-on-button planner proposals are repaired to
+  clicks for open/select goals, one planning phase is capped at 30s
+  (decomposition 15s), and task failures show one plain-language message.
 - **Reliability decisions.** `reliability.ts` decides recovery after a failed
   or unchanged action: re-perceive, wait for the page to settle, try the next
   grounded candidate, ask the user, confirm, or stop — never repeat a failed
@@ -88,7 +101,7 @@ Then use the mic button in the NexVision popup. No account or API key needed.
   miss. NexVision asks or confirms instead of guessing when unsure.
 - Voice needs the local whisper.cpp server running; transcription quality
   depends on the whisper model you choose.
-- Conversation memory is per popup session in Phase 1.
+- Chat/conversation memory persists locally across popup reopen (capped, clearable); it is not synced anywhere.
 - Browser tasks remain bounded (few steps, `click`/`type`/`focus`).
 
 ## Test

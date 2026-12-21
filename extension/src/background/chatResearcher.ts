@@ -21,7 +21,7 @@ import type {
 } from '../shared/types.js';
 import { parseUrlDetails, isRestrictedUrlScheme } from '../shared/urlIntelligence.js';
 import { sanitizePageRepresentation } from '../privacy/sanitizer.js';
-import { buildPageChatContext } from './chatContext.js';
+import { buildPageChatContext, sanitizeUrlForContext } from './chatContext.js';
 
 export type ChatIntent =
   | 'current_page_question'
@@ -403,7 +403,7 @@ export function buildEvidenceGroundedPrompt(
       evidenceLines.push(`Site Search Query: "${research.searchQuery}"`);
     }
     if (research.pageTitle || research.pageUrl) {
-      evidenceLines.push(`Evidence Source: ${research.pageTitle || 'Target Page'} (${research.pageUrl || ''})`);
+      evidenceLines.push(`Evidence Source: ${research.pageTitle || 'Target Page'} (${sanitizeUrlForContext(research.pageUrl)})`);
     }
 
     evidenceLines.push('Extracted Facts:');

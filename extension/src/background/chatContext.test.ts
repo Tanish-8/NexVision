@@ -5,6 +5,9 @@ import {
   buildUnavailablePageContext,
   buildPageChatContext,
   buildChatUserPrompt,
+  sanitizeUrlForContext,
+  extractVisibleNumberFacts,
+  guardNumericClaims,
   CHAT_SYSTEM_PROMPT
 } from './chatContext.js';
 import type { PageRepresentation, PageElement } from '../shared/types.js';
@@ -369,5 +372,62 @@ describe('chatContext Module', () => {
       expect(CHAT_SYSTEM_PROMPT).toContain('ground your answers in the provided [Current Webpage Context]');
       expect(CHAT_SYSTEM_PROMPT).toContain('Never ask the user for the URL or website name when it is already provided');
     });
+  });
+});
+
+
+describe('numeric grounding (live-test regression)', () => {
+  const page: PageRepresentation = {
+    schemaVersion: '1.0',
+    metadata: {
+      title: "Striver's A2Z DSA Sheet",
+      url: 'https://takeuforward.org/prep-hub/strivers-a2z-dsa-sheet?open=1997',
+    },
+    viewport: { width: 1280, height: 800 },
+    elements: [
+      { id: 'e1', tagName: 'h1', role: 'heading', visibleText: "Striver's A2Z DSA Sheet", state: { visible: true } },
+      { id: 'e2', tagName: 'span', role: 'generic', visibleText: '15', state: { visible: true } },
+      { id: 'e3', tagName: 'span', role: 'generic', visibleText: '/ 495', state: { visible: true } },
+      { id: 'e4', tagName: 'span', role: 'generic', visibleText: '10558 online', state: { visible: true } },
+      { id: 'e5', tagName: 'p', role: 'generic', visibleText: 'Learn data structures and algorithms in a clear sequence.', state: { visible: true } },
+    ],
+  };
+
+  it('strips URL query numbers from context', () => {
+    expect(sanitizeUrlForContext(page.metadata.url)).toBe(
+      'https://takeuforward.org/prep-hub/strivers-a2z-dsa-sheet',
+    );
+    const context = buildPageChatContext(page);
+    expect(context).not.toContain('1997');
+    expect(context).not.toContain('open=');
+  });
+
+  it('preserves label-number association for progress and online counts', () => {
+    const facts = extractVisibleNumberFacts(page.elements);
+    expect(facts.some((f) => f.includes('15 / 495'))).toBe(true);
+    expect(facts.some((f) => f.includes('10558 online') && f.includes('people online'))).toBe(true);
+    const context = buildPageChatContext(page);
+    expect(context).toContain('Visible Numbers');
+    expect(context).toContain('15 / 495');
+  });
+
+  it('guard cannot claim URL-derived 1997 completed or online problems', () => {
+    const context = buildPageChatContext(page);
+    const guarded = guardNumericClaims(
+      "This page is Striver's A2Z DSA Sheet. You have completed 1997 problems, " +
+      'with 10558 online problems and 0 in the plan. It includes 450 learning items.',
+      context,
+      'What is this page about, and how much have I completed?',
+    );
+    expect(guarded).not.toContain('1997');
+    expect(guarded).not.toContain('online problems');
+    expect(guarded).not.toContain('450');
+    expect(guarded).toContain('15 of 495');
+  });
+
+  it('guard keeps supported numbers and states uncertainty when none survive', () => {
+    const context = buildPageChatContext(page);
+    expect(guardNumericClaims('You have completed 15 of 495 problems.', context)).toContain('15 of 495');
+    expect(guardNumericClaims('There are 7777 problems here.', context)).toContain("couldn't verify");
   });
 });

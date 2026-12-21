@@ -2025,6 +2025,43 @@ export class DeterministicRulePlanner implements PlannerDriver {
   }
 }
 
+
+const OPEN_SELECT_GOAL = /\b(open|expand|show|click|select|view|kholo|dikhao)\b/i;
+const RISKY_CLICK_LABEL = /\b(pay|payment|checkout|buy|purchase|delete|erase|remove|send|submit|transfer|withdraw|book|reserve)\b/i;
+
+/**
+ * Repairs an invalid type/focus proposal aimed at a click-compatible
+ * button/link when the goal is to open/select/show something. Live-test
+ * root cause: the LLM proposed typing into a section button and planning
+ * terminally failed. Clicking the same grounded, non-risky element is the
+ * intended action; anything else stays incompatible.
+ */
+export function repairInvalidActionProposal(
+  proposal: { targetElementId: string; actionType: ActionType; payload?: unknown; rationale?: string },
+  goalDescription: string,
+  pageElement: PageElement | undefined,
+  target: ActionTarget,
+  strictRoleMatching: boolean,
+): { targetElementId: string; actionType: ActionType; payload?: unknown; rationale?: string } | undefined {
+  if (proposal.actionType !== 'type' && proposal.actionType !== 'focus') return undefined;
+  if (!OPEN_SELECT_GOAL.test(goalDescription ?? '')) return undefined;
+  const label = `${pageElement?.accessibleName ?? ''} ${pageElement?.visibleText ?? ''}`;
+  if (RISKY_CLICK_LABEL.test(label) || RISKY_CLICK_LABEL.test(goalDescription ?? '')) return undefined;
+  const role = pageElement?.role ?? target.role;
+  const clickLike = role === 'button' || role === 'link' || role === 'tab' || role === 'menuitem' ||
+    pageElement?.tagName?.toLowerCase() === 'button' || pageElement?.tagName?.toLowerCase() === 'a';
+  if (!clickLike) return undefined;
+  if (!validateActionRoleCompatibility(pageElement, target, 'click', strictRoleMatching).compatible) {
+    return undefined;
+  }
+  return {
+    ...proposal,
+    actionType: 'click',
+    payload: undefined,
+    rationale: `Repaired invalid ${proposal.actionType} on a ${role ?? 'clickable'} element into a click for the open/select goal`,
+  };
+}
+
 // ---------------------------------------------------------------------------
 // 8. Main Planning Orchestration Function
 // ---------------------------------------------------------------------------
@@ -2227,7 +2264,7 @@ export async function planNextStep(
   // STAGE 3 — POST-DRIVER PROPOSAL VALIDATION
 
   // 7. Validate proposal structure
-  const proposal = proposalResult.proposal;
+  let proposal = proposalResult.proposal;
   if (typeof proposal !== 'object' || proposal === null) {
     return {
       status: 'FAILED',
@@ -2255,10 +2292,30 @@ export async function planNextStep(
     };
   }
 
-  // 7b. Validate action against active phase allowedActions (Phase C: Action Allowlist Enforcement)
+  // 7a. Repair invalid type/focus-on-button proposals for open/select goals
+  // before allowlist/compatibility checks terminally fail planning.
   const activePhase = resolveActivePhase(input.goal, input.context, input.history);
+  let proposalWasRepaired = false;
+  {
+    const repairTarget = validatedAvailableTargets.find((t) => t.elementId === proposal.targetElementId);
+    const repairElement = repairTarget
+      ? validatedPageElements.find((e) => e.id === repairTarget.elementId)
+      : undefined;
+    if (repairTarget) {
+      const repaired = repairInvalidActionProposal(
+        proposal,
+        `${input.goal.description} ${activePhase?.description ?? ''}`,
+        repairElement,
+        repairTarget,
+        validatedOptions?.strictRoleMatching ?? DEFAULT_STRICT_ROLE_MATCHING,
+      );
+      if (repaired) { proposal = repaired as typeof proposal; proposalWasRepaired = true; }
+    }
+  }
+
+  // 7b. Validate action against active phase allowedActions (Phase C: Action Allowlist Enforcement)
   if (activePhase?.allowedActions && activePhase.allowedActions.length > 0) {
-    if (!activePhase.allowedActions.includes(proposal.actionType)) {
+    if (!proposalWasRepaired && !activePhase.allowedActions.includes(proposal.actionType)) {
       return {
         status: 'FAILED',
         planId,
