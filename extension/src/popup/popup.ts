@@ -20,6 +20,15 @@ import type {
   CheckHealthResponseData
 } from '../shared/types.js';
 import type { DemoStep } from '../background/demoRunner.js';
+import { routeInstruction, type CompiledGoal, type AssistantEntityRef } from '../assistant/intentRouter.js';
+import {
+  createConversationState, recordTurn, type ConversationState,
+} from '../assistant/conversationState.js';
+import { composeAnswer, composeClarification, composeConfirmation } from '../assistant/responseComposer.js';
+import {
+  transcribeWithLocalWhisper, shortenForSpeech, selectLocalVoice,
+  transitionVoiceState, type VoiceState,
+} from '../assistant/voice.js';
 
 // ---------------------------------------------------------------------------
 // Type Definitions
@@ -70,6 +79,10 @@ export function getDomElements() {
     thinkingIndicator:document.getElementById('thinking-indicator') as HTMLElement | null,
     chatInput:        document.getElementById('chat-input') as HTMLTextAreaElement | null,
     sendBtn:          document.getElementById('send-btn') as HTMLButtonElement | null,
+    micBtn:           document.getElementById('mic-btn') as HTMLButtonElement | null,
+    voiceCancelBtn:   document.getElementById('voice-cancel-btn') as HTMLButtonElement | null,
+    speakerBtn:       document.getElementById('speaker-btn') as HTMLButtonElement | null,
+    voiceStatus:      document.getElementById('voice-status') as HTMLElement | null,
 
     taskInput:        document.getElementById('task-input') as HTMLTextAreaElement | null,
     runAgentBtn:      document.getElementById('run-agent-btn') as HTMLButtonElement | null,
@@ -99,14 +112,33 @@ export function getDomElements() {
 // ---------------------------------------------------------------------------
 
 let currentMode: PopupMode = 'chat';
+/** Null = unified assistant (default). Set only via the advanced override. */
+let modeOverride: PopupMode | null = null;
 let activeRunId: string | null = null;
 const sessionMessages: ChatMessage[] = [];
 const processedTerminalRuns = new Set<string>();
+let assistantState: ConversationState = createConversationState();
+let pendingCompiled: CompiledGoal | null = null;
+let voiceState: VoiceState = 'idle';
+let voiceRepliesEnabled = false;
+let mediaRecorder: MediaRecorder | null = null;
+let mediaStream: MediaStream | null = null;
+let recordedChunks: Blob[] = [];
+let voiceCancelled = false;
 
 export function _resetStateForTesting(): void {
   activeRunId = null;
   sessionMessages.length = 0;
   processedTerminalRuns.clear();
+  assistantState = createConversationState();
+  pendingCompiled = null;
+  modeOverride = null;
+  voiceState = 'idle';
+  voiceRepliesEnabled = false;
+}
+
+export function getAssistantStateForTesting(): ConversationState {
+  return assistantState;
 }
 
 // ---------------------------------------------------------------------------
@@ -115,6 +147,7 @@ export function _resetStateForTesting(): void {
 
 export function setMode(mode: PopupMode): void {
   currentMode = mode;
+  modeOverride = mode;
   const els = getDomElements();
 
   if (mode === 'chat') {
@@ -377,7 +410,7 @@ function formatAssistantText(text: string): string {
 // Chat Submission Handler
 // ---------------------------------------------------------------------------
 
-export async function submitChatMessage(text: string): Promise<void> {
+export async function submitChatMessage(text: string, displayText?: string): Promise<void> {
   const userText = text.trim();
   if (!userText) return;
 
@@ -387,7 +420,7 @@ export async function submitChatMessage(text: string): Promise<void> {
     id: `user-${Date.now()}`,
     sender: 'user',
     mode: 'chat',
-    text: userText,
+    text: displayText?.trim() || userText,
     timestamp: Date.now()
   };
   sessionMessages.push(userMsg);
@@ -446,16 +479,23 @@ export async function submitChatMessage(text: string): Promise<void> {
     setThinking(false);
 
     if (res.success && res.data?.reply) {
+      const composed = composeAnswer(res.data.reply);
       const assistantMsg: ChatMessage = {
         id: `asst-${Date.now()}`,
         sender: 'assistant',
         mode: 'chat',
-        text: res.data.reply,
+        text: composed.text,
         timestamp: Date.now(),
         researchContext: res.data.researchContext
       };
       sessionMessages.push(assistantMsg);
       renderMessage(assistantMsg);
+      assistantState = recordTurn(assistantState, {
+        user: displayText?.trim() || userText,
+        assistant: composed.text,
+        entities: extractEntitiesFromResearch(res.data.researchContext),
+      });
+      speakSummary(composed.voiceText);
     } else {
       const errorMsg: ChatMessage = {
         id: `asst-err-${Date.now()}`,
@@ -502,7 +542,7 @@ function setThinking(active: boolean, statusText?: string): void {
 // Browser Task Submission Handler
 // ---------------------------------------------------------------------------
 
-export async function submitTask(goalDescription: string): Promise<void> {
+export async function submitTask(goalDescription: string, displayText?: string): Promise<void> {
   const goal = goalDescription.trim() || 'Search for laptops under ₹50,000';
   const els = getDomElements();
 
@@ -512,7 +552,7 @@ export async function submitTask(goalDescription: string): Promise<void> {
     id: `user-${Date.now()}`,
     sender: 'user',
     mode: 'task',
-    text: goal,
+    text: displayText?.trim() || goal,
     timestamp: Date.now()
   };
   sessionMessages.push(userMsg);
@@ -631,17 +671,283 @@ export async function submitTask(goalDescription: string): Promise<void> {
 // Send Button Dispatcher
 // ---------------------------------------------------------------------------
 
+function renderAssistantNote(text: string): void {
+  const msg: ChatMessage = {
+    id: `asst-${Date.now()}`,
+    sender: 'assistant',
+    mode: 'chat',
+    text,
+    timestamp: Date.now()
+  };
+  sessionMessages.push(msg);
+  renderMessage(msg);
+}
+
+function renderUserNote(text: string): void {
+  const msg: ChatMessage = {
+    id: `user-${Date.now()}`,
+    sender: 'user',
+    mode: 'chat',
+    text,
+    timestamp: Date.now()
+  };
+  sessionMessages.push(msg);
+  renderMessage(msg);
+  const els = getDomElements();
+  if (els.chatInput) els.chatInput.value = '';
+}
+
+function extractEntitiesFromResearch(
+  context: ChatMessage['researchContext'],
+): AssistantEntityRef[] {
+  if (!context) return [];
+  const entities = new Map<string, AssistantEntityRef>();
+  for (const fact of context.verifiedFacts ?? []) {
+    const title = fact.entityName?.trim();
+    if (!title) continue;
+    const existing = entities.get(title);
+    const price = fact.field === 'price'
+      ? Number(fact.value.replace(/[^\d.]/g, ''))
+      : undefined;
+    entities.set(title, {
+      id: existing?.id ?? `entity-${entities.size + 1}`,
+      title,
+      price: price && Number.isFinite(price) ? price : existing?.price,
+      url: fact.sourceUrl || existing?.url,
+      timestamp: fact.timestamp ?? existing?.timestamp,
+    });
+  }
+  for (const source of context.sourcesVisited ?? []) {
+    if (source.title && !entities.has(source.title)) {
+      entities.set(source.title, {
+        id: `entity-${entities.size + 1}`,
+        title: source.title,
+        url: source.url,
+      });
+    }
+  }
+  return [...entities.values()];
+}
+
+function dispatchCompiled(compiled: CompiledGoal, displayText: string): void {
+  assistantState = recordTurn(assistantState, { user: displayText, compiled });
+  if (compiled.route === 'act') {
+    submitTask(compiled.goal, displayText);
+  } else {
+    submitChatMessage(compiled.goal, displayText);
+  }
+}
+
+/**
+ * Unified assistant entry point: the user never has to pick Chat vs Task.
+ * Clarify/confirm turns preserve the pending goal; advanced mode buttons
+ * remain an explicit override only.
+ */
+export function handleUnifiedInstruction(rawText: string): void {
+  const text = rawText.trim();
+  if (!text) return;
+
+  // Answering a confirmation?
+  if (pendingCompiled?.route === 'confirm') {
+    const pending = pendingCompiled;
+    pendingCompiled = null;
+    renderUserNote(text);
+    if (/^(yes|yeah|yep|ok|okay|haan|ha|go ahead|do it|confirm)\b/i.test(text)) {
+      dispatchCompiled({ ...pending, route: 'act', requiresConfirmation: false }, pending.original);
+    } else {
+      assistantState = recordTurn(assistantState, { user: text });
+      renderAssistantNote('Okay, I will not do that.');
+      speakSummary('Okay, I will not do that.');
+    }
+    return;
+  }
+
+  // Answering a clarification? Combine with the original instruction.
+  let effectiveText = text;
+  if (pendingCompiled?.route === 'clarify') {
+    effectiveText = `${pendingCompiled.original} ${text}`;
+    pendingCompiled = null;
+  }
+
+  const compiled = routeInstruction(effectiveText, {
+    entities: assistantState.entities,
+    sessionGoal: assistantState.sessionGoal,
+    preferences: assistantState.preferences,
+  });
+
+  if (compiled.route === 'clarify') {
+    pendingCompiled = compiled;
+    assistantState = recordTurn(assistantState, { user: text, compiled });
+    renderUserNote(text);
+    const question = composeClarification(
+      compiled.clarificationQuestion ?? 'Could you tell me a little more?',
+    );
+    renderAssistantNote(question.text);
+    speakSummary(question.voiceText);
+    return;
+  }
+  if (compiled.route === 'confirm') {
+    pendingCompiled = compiled;
+    assistantState = recordTurn(assistantState, { user: text, compiled });
+    renderUserNote(text);
+    const prompt = composeConfirmation(compiled.original);
+    renderAssistantNote(prompt.text);
+    speakSummary(prompt.voiceText);
+    return;
+  }
+
+  // Advanced override: respect an explicit Chat/Task choice, except that the
+  // confirmation gate above always applies.
+  if (modeOverride === 'chat') {
+    assistantState = recordTurn(assistantState, { user: text, compiled });
+    submitChatMessage(text, text);
+    return;
+  }
+  if (modeOverride === 'task') {
+    assistantState = recordTurn(assistantState, { user: text, compiled });
+    submitTask(text, text);
+    return;
+  }
+  dispatchCompiled(compiled, text);
+}
+
 export function handleSend(): void {
   const els = getDomElements();
   if (!els.chatInput) return;
   const text = els.chatInput.value.trim();
   if (!text) return;
+  handleUnifiedInstruction(text);
+}
 
-  if (currentMode === 'chat') {
-    submitChatMessage(text);
-  } else {
-    submitTask(text);
+// ---------------------------------------------------------------------------
+// Local voice: push-to-talk -> local whisper.cpp -> editable transcript.
+// Audio never leaves this device; TTS uses local system voices only.
+// ---------------------------------------------------------------------------
+
+function setVoiceStatus(text: string): void {
+  const els = getDomElements();
+  if (els.voiceStatus) els.voiceStatus.textContent = text;
+  if (els.micBtn) {
+    els.micBtn.classList.toggle('listening', voiceState === 'listening');
+    els.micBtn.setAttribute('aria-pressed', voiceState === 'listening' ? 'true' : 'false');
+    els.micBtn.title = voiceState === 'listening'
+      ? 'Stop recording'
+      : 'Speak (local voice, stays on this device)';
   }
+  if (els.voiceCancelBtn) {
+    els.voiceCancelBtn.style.display =
+      voiceState === 'listening' || voiceState === 'transcribing' ? '' : 'none';
+  }
+}
+
+export function speakSummary(text: string): void {
+  if (!voiceRepliesEnabled) return;
+  if (typeof speechSynthesis === 'undefined' || typeof SpeechSynthesisUtterance === 'undefined') return;
+  const spoken = shortenForSpeech(text);
+  if (!spoken) return;
+  speechSynthesis.cancel();
+  const utterance = new SpeechSynthesisUtterance(spoken);
+  const voice = selectLocalVoice(speechSynthesis.getVoices());
+  if (voice) utterance.voice = voice;
+  voiceState = transitionVoiceState(voiceState, 'start_speaking');
+  utterance.onend = () => {
+    voiceState = transitionVoiceState(voiceState, 'stop_speaking');
+    setVoiceStatus('');
+  };
+  speechSynthesis.speak(utterance);
+}
+
+function stopSpeaking(): void {
+  if (typeof speechSynthesis !== 'undefined') speechSynthesis.cancel();
+  voiceState = transitionVoiceState(voiceState, 'stop_speaking');
+}
+
+export async function toggleVoiceRecording(): Promise<void> {
+  if (voiceState === 'listening') {
+    mediaRecorder?.stop();
+    return;
+  }
+  if (voiceState === 'transcribing') return;
+  stopSpeaking();
+  if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === 'undefined') {
+    voiceState = 'error';
+    setVoiceStatus('Microphone recording is not available here. Please type instead.');
+    return;
+  }
+  try {
+    mediaStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+  } catch {
+    voiceState = 'error';
+    setVoiceStatus('Microphone permission was denied. Please type instead.');
+    return;
+  }
+  recordedChunks = [];
+  voiceCancelled = false;
+  mediaRecorder = new MediaRecorder(mediaStream);
+  mediaRecorder.ondataavailable = (event) => {
+    if (event.data.size > 0) recordedChunks.push(event.data);
+  };
+  mediaRecorder.onstop = async () => {
+    mediaStream?.getTracks().forEach((track) => track.stop());
+    mediaStream = null;
+    if (voiceCancelled) {
+      voiceState = 'idle';
+      setVoiceStatus('Voice cancelled.');
+      return;
+    }
+    voiceState = transitionVoiceState(voiceState, 'stop_listening');
+    setVoiceStatus('Transcribing locally…');
+    try {
+      const transcript = await transcribeWithLocalWhisper(
+        new Blob(recordedChunks, { type: mediaRecorder?.mimeType || 'audio/webm' }),
+      );
+      voiceState = transitionVoiceState(voiceState, 'transcript_ready');
+      const els = getDomElements();
+      if (els.chatInput) {
+        // Show the transcript for review/editing; never auto-send voice input.
+        els.chatInput.value = transcript;
+        els.chatInput.focus();
+      }
+      voiceRepliesEnabled = true;
+      updateSpeakerButton();
+      setVoiceStatus(`Heard: "${transcript}" — check it, then press Send.`);
+    } catch (err) {
+      voiceState = 'error';
+      setVoiceStatus(err instanceof Error ? err.message : 'Local voice transcription failed.');
+    }
+  };
+  mediaRecorder.start();
+  voiceState = transitionVoiceState(voiceState, 'start_listening');
+  setVoiceStatus('Listening… click the mic again to stop. Audio stays on this device.');
+}
+
+export function cancelVoice(): void {
+  voiceCancelled = true;
+  if (voiceState === 'listening') {
+    mediaRecorder?.stop();
+  } else {
+    voiceState = 'idle';
+    setVoiceStatus('Voice cancelled.');
+  }
+  stopSpeaking();
+}
+
+function updateSpeakerButton(): void {
+  const els = getDomElements();
+  if (els.speakerBtn) {
+    els.speakerBtn.setAttribute('aria-pressed', voiceRepliesEnabled ? 'true' : 'false');
+    els.speakerBtn.classList.toggle('active', voiceRepliesEnabled);
+    els.speakerBtn.title = voiceRepliesEnabled
+      ? 'Voice replies on (local voices only) — click to mute'
+      : 'Voice replies off — click to hear short spoken answers';
+  }
+}
+
+export function toggleVoiceReplies(): void {
+  voiceRepliesEnabled = !voiceRepliesEnabled;
+  if (!voiceRepliesEnabled) stopSpeaking();
+  updateSpeakerButton();
+  setVoiceStatus(voiceRepliesEnabled ? 'Voice replies on.' : 'Voice replies off.');
 }
 
 // ---------------------------------------------------------------------------
@@ -1083,6 +1389,10 @@ export function init(): void {
   els.modeTaskBtn?.addEventListener('click', () => setMode('task'));
 
   els.sendBtn?.addEventListener('click', handleSend);
+  els.micBtn?.addEventListener('click', () => { void toggleVoiceRecording(); });
+  els.voiceCancelBtn?.addEventListener('click', cancelVoice);
+  els.speakerBtn?.addEventListener('click', toggleVoiceReplies);
+  updateSpeakerButton();
   els.chatInput?.addEventListener('keydown', (e: KeyboardEvent) => {
     if (e.key === 'Enter' && !e.shiftKey) {
       e.preventDefault();

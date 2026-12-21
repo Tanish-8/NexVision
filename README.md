@@ -3,7 +3,7 @@
 **Privacy-First, On-Device AI Browser Agent & Contextual Intelligence**
 
 [![Build Status](https://img.shields.io/badge/build-passing-brightgreen)]()
-[![Tests](https://img.shields.io/badge/tests-1119%20passed-success)]()
+[![Tests](https://img.shields.io/badge/tests-1180%20passed-success)]()
 [![Typecheck](https://img.shields.io/badge/typecheck-clean-brightgreen)]()
 [![Manifest](https://img.shields.io/badge/manifest-v3-blue)]()
 [![Local AI](https://img.shields.io/badge/inference-100%25%20local%20(127.0.0.1%3A8080)-orange)]()
@@ -14,7 +14,9 @@ NexVision is an open-source, privacy-first browser extension that enables local 
 
 ## Key Capabilities
 
-NexVision provides two complementary operating modes within a unified extension interface:
+NexVision 2.0 is **one unified local assistant**: type or speak in your own words and it decides whether to answer, research, act, ask one clarification question, or confirm before an irreversible action. It understands simple wording, paraphrases, typos, and common Hinglish (e.g. *"yeh wala kholo"*, *"sasta wala dikhao"*), remembers results within the session (*"open the second one"*), and replies with only what's necessary. Local voice uses a whisper.cpp server on your own machine — audio never leaves the device. See [docs/NEXVISION_2.md](docs/NEXVISION_2.md).
+
+Under the hood it combines two capabilities (the old Chat / Task buttons remain only as an advanced override):
 
 ### 💬 1. Contextual Chat & Grounded Research Mode
 - **URL & Webpage Intelligence**: Automatically parses domain semantics (eTLD+1), page archetypes (`home`, `search_results`, `product`, `article`), meta descriptions, canonical URLs, and schema.org JSON-LD structured data.
@@ -157,14 +159,14 @@ npm test
 # Run TypeScript typecheck across all workspaces
 npm run typecheck
 
-# Run linter
+# Lint (currently reports that no linter is configured yet)
 npm run lint
 ```
 
 **Current Verification Status**:
-- **Extension Workspace**: 23 test files, 1,049 tests passing (**100%**)
+- **Extension Workspace**: 25 test files, 1,110 tests passing (**100%**)
 - **Vision Workspace**: 3 test files, 70 tests passing (**100%**)
-- **Total**: **1,119 / 1,119 tests passing**
+- **Total**: **1,180 / 1,180 tests passing**
 
 ---
 
@@ -236,6 +238,7 @@ To ensure complete transparency, the following technical limitations apply to th
 
 ## Documentation Index
 
+- ✨ [**NexVision 2.0 Local Assistant**](docs/NEXVISION_2.md): Unified natural-instruction routing, conversation memory, local voice setup, and reliability decisions.
 - 📘 [**Architecture Overview**](docs/ARCHITECTURE.md): Complete system architecture, component lifecycles, and sequence diagrams.
 - 🔒 [**Privacy & Security Specification**](docs/PRIVACY_AND_SECURITY.md): Threat models, sanitization algorithms, and injection defenses.
 - 🧠 [**AI Model Architecture**](docs/AI_MODEL_ARCHITECTURE.md): Local Qwen2.5-VL integration and proposed multi-model design.

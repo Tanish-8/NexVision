@@ -55,6 +55,7 @@ import { nullVisionAdapter } from './service-worker.js';
 import { createLlamaVisionAdapter } from './llamaVisionAdapter.js';
 import { captureVisibleTab } from './screenshot.js';
 import { executeAction } from './executor.js';
+import { decideRecovery, type RecoveryDecision } from '../assistant/reliability.js';
 
 // ---------------------------------------------------------------------------
 // Constants
@@ -147,6 +148,8 @@ export interface DemoRunResult {
   readonly steps: readonly DemoStep[];
   readonly totalSteps: number;
   readonly message: string;
+  /** NexVision 2.0: what the assistant should do next after a failure. */
+  readonly recovery?: RecoveryDecision;
 }
 
 export interface DemoRunnerOptions {
@@ -2668,7 +2671,13 @@ export async function runDemoAgentWithProvider(
                 step.execution && !step.execution.success ? 'EXECUTION_FAILED' : 'PLAN_FAILED',
         steps,
         totalSteps: steps.length,
-        message: reason
+        message: reason,
+        recovery: decideRecovery({
+          outcome: perceptionFailed ? 'stale_target' : 'error',
+          attempt: stepIndex,
+          maxAttempts: MAX_PHASE_RETRIES + 1,
+          failedTargetIds: step.execution?.elementId ? [step.execution.elementId] : [],
+        })
       };
     }
 
@@ -2714,7 +2723,13 @@ export async function runDemoAgentWithProvider(
           status: 'PLAN_FAILED',
           steps,
           totalSteps: steps.length,
-          message: `Repeated ineffective action detected: ${safeAction.type} on ${safeAction.target.elementId} in phase '${activePhase?.phaseId ?? currentPhaseIndex}'`
+          message: `Repeated ineffective action detected: ${safeAction.type} on ${safeAction.target.elementId} in phase '${activePhase?.phaseId ?? currentPhaseIndex}'`,
+          recovery: decideRecovery({
+            outcome: 'no_change',
+            attempt: consecutiveSameActionCount,
+            maxAttempts: MAX_PHASE_RETRIES,
+            failedTargetIds: [safeAction.target.elementId],
+          })
         };
       }
     }
@@ -2830,7 +2845,12 @@ export async function runDemoAgentWithProvider(
             status: 'PLAN_FAILED',
             steps,
             totalSteps: steps.length,
-            message: `Exceeded maximum retries (${MAX_PHASE_RETRIES}) for phase '${activePhase.phaseId}'`
+            message: `Exceeded maximum retries (${MAX_PHASE_RETRIES}) for phase '${activePhase.phaseId}'`,
+            recovery: decideRecovery({
+              outcome: 'no_change',
+              attempt: retryCountInCurrentPhase,
+              maxAttempts: MAX_PHASE_RETRIES,
+            })
           };
         }
       }

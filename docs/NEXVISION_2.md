@@ -1,0 +1,102 @@
+# NexVision 2.0 — Local Unified Assistant (Phase 1)
+
+NexVision 2.0 turns the separate Chat / Browser Task modes into **one local
+assistant**. You type or speak in your own words; NexVision decides whether to
+answer, research, act, ask one clarification question, or confirm before an
+irreversible action. Everything stays on your device: no cloud AI, no external
+speech APIs, no telemetry.
+
+## How it works
+
+```
+normal instruction (typed or spoken)
+        │
+        ▼
+intent router + goal compiler   extension/src/assistant/intentRouter.ts
+  answer / research / act / clarify / confirm
+  constraints (budget, cheapest/latest, quantity), slots, risk, confidence
+        │
+        ├── answer/research ──► existing grounded chat path (local model)
+        ├── act ──────────────► existing deterministic agent path
+        ├── clarify ──────────► one question; pending goal is preserved
+        └── confirm ──────────► pay/delete/send/book/submit need a "yes" first
+```
+
+- **Natural language first.** Deterministic routing handles simple English,
+  paraphrases, common typos, and common Hinglish (e.g. *"yeh wala kholo"*,
+  *"sasta wala dikhao"*, *"dusra wala"*) without exact commands and without
+  needing the model. An optional structured local-model refinement contract is
+  defined in `intentRouter.ts`; it can never downgrade a confirmation gate.
+- **Conversation memory.** `conversationState.ts` keeps the session goal,
+  result entities, preferences, and completed steps, and resolves references
+  like *"that one"*, *"second one"*, *"cheaper one"*, *"latest one"*. State is
+  in-memory per popup session in Phase 1, behind a storage-adapter interface
+  (persistent `chrome.storage.local` would need the `storage` permission).
+- **Necessary-only responses.** `responseComposer.ts` produces answer-first,
+  jargon-free text plus a short voice summary. Detail stays separate.
+- **Reliability decisions.** `reliability.ts` decides recovery after a failed
+  or unchanged action: re-perceive, wait for the page to settle, try the next
+  grounded candidate, ask the user, confirm, or stop — never repeat a failed
+  action blindly. `demoRunner` results now carry this `recovery` decision.
+- **Evaluation seed.** `evaluation.ts` is the start of NexVision-Bench:
+  natural-instruction cases (paraphrases, Hinglish, ambiguous, risky) asserted
+  in `assistant.test.ts`.
+
+The Chat / Browser Task buttons remain only as an **advanced override**; a
+normal user never has to choose a mode. The confirmation gate applies even in
+override mode.
+
+## Local voice
+
+- **Push-to-talk:** click the mic, speak, click again to stop. The transcript
+  is shown in the input box for review/editing and is **never auto-sent**.
+  Cancel with the ✕ button.
+- **Speech-to-text is local only.** Audio is sent to a whisper.cpp-compatible
+  server on this machine at `http://127.0.0.1:8081/inference` (loopback
+  endpoints are enforced in code). Chrome's cloud speech recognition is not
+  used. If the server is offline, NexVision says so and your audio goes
+  nowhere — just type instead.
+- **Text-to-speech** uses local system voices (`speechSynthesis`), speaks only
+  the concise summary, and can be muted/stopped with the speaker button.
+- The browser will ask for microphone permission on first use. Keep the popup
+  open while recording (a side-panel surface is a future improvement).
+
+### Start the local voice server (whisper.cpp)
+
+```bash
+# Build whisper.cpp, download a model (e.g. ggml-base.en.bin or ggml-small.bin),
+# then run its HTTP server on loopback:
+./build/bin/whisper-server -m models/ggml-base.en.bin --host 127.0.0.1 --port 8081
+```
+
+Then use the mic button in the NexVision popup. No account or API key needed.
+
+## Privacy boundaries (unchanged invariants)
+
+- No cloud AI, external speech APIs, analytics, or telemetry.
+- Page data is sanitized before it reaches the local model.
+- Actions stay deterministically grounded (`click` / `type` / `focus`).
+- Voice audio only ever goes to a loopback whisper.cpp server.
+- Known gap (unchanged): text visible inside screenshots/canvas is not yet
+  redacted before reaching the local vision model. It still never leaves the
+  device, but visual PII masking remains future work.
+
+## Limitations
+
+- Understanding quality is bounded by the local model (Qwen2.5-VL-3B) and your
+  hardware; the deterministic router helps, but complex reasoning can still
+  miss. NexVision asks or confirms instead of guessing when unsure.
+- Voice needs the local whisper.cpp server running; transcription quality
+  depends on the whisper model you choose.
+- Conversation memory is per popup session in Phase 1.
+- Browser tasks remain bounded (few steps, `click`/`type`/`focus`).
+
+## Test
+
+```bash
+npm run typecheck
+npm test        # includes assistant core, NexVision-Bench seed, popup routing
+npm run build
+```
+
+Note: `npm run lint` currently reports that no linter is configured yet.
